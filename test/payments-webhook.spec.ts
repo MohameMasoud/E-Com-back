@@ -3,7 +3,7 @@ import { ConfigService } from '@nestjs/config';
 import type { AppEnv } from '../src/config/env.validation';
 import { MoyasarAdapter } from '../src/modules/payments/adapters/moyasar/moyasar.adapter';
 import { MoyasarClient } from '../src/modules/payments/adapters/moyasar/moyasar.client';
-import { decimalToMinorUnits, minorUnitsToDecimal } from '../src/modules/payments/utils/money.util';
+import { decimalToMinorUnits, minorUnitsToDecimalString } from '../src/modules/payments/utils/money.util';
 
 describe('Moyasar Adapter & Webhook Security (Phase 8 Unit Suite)', () => {
   const createAdapter = (appEnv: 'development' | 'production' = 'development') => {
@@ -12,7 +12,7 @@ describe('Moyasar Adapter & Webhook Security (Phase 8 Unit Suite)', () => {
         const map: Partial<Record<keyof AppEnv, unknown>> = {
           APP_ENV: appEnv,
           MOYASAR_SECRET_KEY: 'sk_test_example_key',
-          MOYASAR_WEBHOOK_SECRET_TOKEN: 'whsec_test_exact_token',
+          MOYASAR_WEBHOOK_SECRET: 'whsec_test_exact_token',
         };
         return map[key];
       },
@@ -24,8 +24,8 @@ describe('Moyasar Adapter & Webhook Security (Phase 8 Unit Suite)', () => {
     expect(decimalToMinorUnits('0.10', 2)).toBe(10);
     expect(decimalToMinorUnits('19.99', 2)).toBe(1999);
     expect(decimalToMinorUnits('1000.05', 2)).toBe(100005);
-    expect(minorUnitsToDecimal(1999, 2)).toBe('19.99');
-    expect(minorUnitsToDecimal(10, 2)).toBe('0.10');
+    expect(minorUnitsToDecimalString(1999, 2)).toBe('19.99');
+    expect(minorUnitsToDecimalString(10, 2)).toBe('0.10');
   });
 
   it('verifies webhook secret_token and strips it before returning safePayload', async () => {
