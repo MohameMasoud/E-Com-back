@@ -40,8 +40,24 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
         }
       }
     } else if (exception instanceof Error) {
-      // Log safe error summary without exposing stack traces or sensitive payloads to clients
-      this.logger.error(`Unhandled exception on ${request.method} ${request.url}: ${exception.message}`);
+      const errorCode =
+        'code' in exception && typeof (exception as { code?: unknown }).code === 'string'
+          ? (exception as { code: string }).code
+          : undefined;
+
+      if (
+        exception.name === 'PrismaClientInitializationError' ||
+        errorCode === 'P1001' ||
+        errorCode === 'P1002' ||
+        errorCode === 'P1003'
+      ) {
+        statusCode = HttpStatus.SERVICE_UNAVAILABLE;
+        message = 'Service temporarily unavailable (database offline)';
+        this.logger.warn(`Database offline on ${request.method} ${request.url}: ${exception.message}`);
+      } else {
+        // Log safe error summary without exposing stack traces or sensitive payloads to clients
+        this.logger.error(`Unhandled exception on ${request.method} ${request.url}: ${exception.message}`);
+      }
     }
 
     const body: ErrorBody = {

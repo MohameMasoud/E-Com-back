@@ -4,7 +4,7 @@
   "private": true,
   "description": "Independent NestJS Modular Monolith Backend API with Prisma ORM and PostgreSQL",
   "scripts": {
-    "build": "nest build",
+    "build": "prisma generate && nest build",
     "dev": "nest start --watch",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
