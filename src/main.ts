@@ -51,8 +51,20 @@ async function bootstrap(): Promise<void> {
     SwaggerModule.setup('api/docs', app, document);
   }
 
+  const httpAdapter = app.getHttpAdapter();
+  httpAdapter.get('/', (_req: unknown, res: { json: (body: unknown) => void }) => {
+    res.json({
+      success: true,
+      service: 'Saudi Single-Store E-Commerce API',
+      health: '/api/v1/health',
+      docs: env !== 'production' ? '/api/docs' : undefined,
+      apiPrefix: '/api/v1',
+    });
+  });
+
   app.enableShutdownHooks();
-  await app.listen(port);
+  const listenPort = Number(process.env.PORT) || port || 3000;
+  await app.listen(listenPort, '0.0.0.0');
 }
 
 void bootstrap();

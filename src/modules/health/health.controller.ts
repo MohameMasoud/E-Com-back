@@ -25,6 +25,7 @@ export class HealthController {
       throw new ServiceUnavailableException({
         status: 'degraded',
         database,
+        message: 'Database is unreachable',
         timestamp: new Date().toISOString(),
       });
     }
