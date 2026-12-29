@@ -16,6 +16,7 @@ import { PaymentsModule } from './modules/payments/payments.module';
 import { ShippingModule } from './modules/shipping/shipping.module';
 import { MediaModule } from './modules/media/media.module';
 import { SecurityModule } from './modules/security/security.module';
+import { CouponsModule } from './modules/coupons/coupons.module';
 
 /**
  * Modular Monolith root module.
@@ -46,6 +47,7 @@ import { SecurityModule } from './modules/security/security.module';
     OrdersModule,
     PaymentsModule,
     ShippingModule,
+    CouponsModule,
   ],
 })
 export class AppModule {}

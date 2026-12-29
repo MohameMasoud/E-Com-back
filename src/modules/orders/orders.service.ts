@@ -11,6 +11,7 @@ import { InventoryService } from '../inventory/inventory.service';
 import { CartService } from '../cart/cart.service';
 import { PaymentGatewaysService } from '../payments/payment-gateways.service';
 import { ShippingConfigService } from '../shipping/shipping-config.service';
+import { CouponsService } from '../coupons/coupons.service';
 
 const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
   PENDING: ['CONFIRMED', 'PROCESSING', 'CANCELLED'],
@@ -47,6 +48,7 @@ export class OrdersService {
     private readonly cartService: CartService,
     private readonly shippingConfigService: ShippingConfigService,
     private readonly paymentGatewaysService: PaymentGatewaysService,
+    private readonly couponsService: CouponsService,
   ) {}
 
   async createDirectOrder(input: CreateDirectOrderInput) {
@@ -109,40 +111,16 @@ export class OrdersService {
       };
     });
 
-    // Optional coupon validation
+    // Optional server-authoritative coupon validation
     let discountTotal = new Prisma.Decimal(0);
     let appliedCoupon: { id: string; code: string } | null = null;
     if (input.promoCode?.trim()) {
-      const code = input.promoCode.trim().toUpperCase();
-      const now = new Date();
-      const coupon = await this.prisma.coupon.findUnique({ where: { code } });
-      if (!coupon || !coupon.isActive) {
-        throw new BadRequestException('Invalid or inactive promo code');
+      const evaluated = await this.couponsService.evaluateCoupon(input.promoCode, subtotal);
+      if (!evaluated.valid || !evaluated.entity) {
+        throw new BadRequestException(evaluated.reason ?? 'Invalid promo code');
       }
-      if (coupon.startsAt && coupon.startsAt > now) {
-        throw new BadRequestException('Promo code is not active yet');
-      }
-      if (coupon.expiresAt && coupon.expiresAt < now) {
-        throw new BadRequestException('Promo code has expired');
-      }
-      if (coupon.usageLimit !== null && coupon.usedCount >= coupon.usageLimit) {
-        throw new BadRequestException('Promo code usage limit reached');
-      }
-      if (coupon.minOrderAmount && subtotal.lt(coupon.minOrderAmount)) {
-        throw new BadRequestException(
-          `Minimum order amount for promo code is ${coupon.minOrderAmount.toFixed(2)} SAR`,
-        );
-      }
-
-      if (coupon.type === 'FIXED') {
-        discountTotal = Prisma.Decimal.min(coupon.value, subtotal);
-      } else if (coupon.type === 'PERCENTAGE') {
-        discountTotal = subtotal.mul(coupon.value).div(100).toDecimalPlaces(2);
-        if (coupon.maxDiscountAmount) {
-          discountTotal = Prisma.Decimal.min(discountTotal, coupon.maxDiscountAmount);
-        }
-      }
-      appliedCoupon = { id: coupon.id, code: coupon.code };
+      discountTotal = evaluated.discountDecimal;
+      appliedCoupon = { id: evaluated.entity.id, code: evaluated.entity.code };
     }
 
     const discountedSubtotal = Prisma.Decimal.max(new Prisma.Decimal(0), subtotal.sub(discountTotal));
@@ -283,17 +261,11 @@ export class OrdersService {
       }
 
       if (appliedCoupon) {
-        await tx.coupon.update({
-          where: { id: appliedCoupon.id },
-          data: { usedCount: { increment: 1 } },
-        });
-        await tx.couponUsage.create({
-          data: {
-            couponId: appliedCoupon.id,
-            orderId: order.id,
-            customerId: input.customerId ?? null,
-            discount: discountTotal,
-          },
+        await this.couponsService.consumeCouponAtomically(tx, {
+          couponId: appliedCoupon.id,
+          orderId: order.id,
+          customerId: input.customerId ?? null,
+          discount: discountTotal,
         });
       }
 

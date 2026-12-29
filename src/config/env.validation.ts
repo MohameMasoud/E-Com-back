@@ -92,6 +92,10 @@ export const envSchema = z.object({
   VAULT_KEY_ID: z.string().optional().default(''),
   VAULT_RSA_PRIVATE_KEY_PEM: z.string().optional().default(''),
   VAULT_RSA_PUBLIC_KEY_PEM: z.string().optional().default(''),
+  OTP_PEPPER: z.string().optional().default(''),
+  OTP_SMS_WEBHOOK_URL: z.string().optional().default(''),
+  OTP_EMAIL_WEBHOOK_URL: z.string().optional().default(''),
+  ADMIN_2FA_ENABLED: z.string().optional().default('false'),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

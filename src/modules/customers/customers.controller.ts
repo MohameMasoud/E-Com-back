@@ -5,11 +5,12 @@ import { PrismaService } from '../../database/prisma.service';
 import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequireActor, RequirePermissions } from '../../common/auth/permissions.decorator';
+import { IsSaudiPhone } from '../../common/validators/saudi.validators';
 
 class CreateAddressDto {
   @ApiProperty({ example: 'SA' }) @IsString() countryCode!: string;
   @ApiProperty() @IsString() recipient!: string;
-  @ApiProperty({ example: '+966500000000' }) @IsString() phone!: string;
+  @ApiProperty({ example: '0501234567' }) @IsString() @IsSaudiPhone() phone!: string;
   @ApiPropertyOptional() @IsOptional() @IsString() region?: string;
   @ApiProperty() @IsString() city!: string;
   @ApiPropertyOptional() @IsOptional() @IsString() district?: string;
@@ -21,7 +22,7 @@ class CreateAddressDto {
 class UpdateCustomerProfileDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) firstName?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) lastName?: string;
-  @ApiPropertyOptional() @IsOptional() @IsString() phone?: string | null;
+  @ApiPropertyOptional({ example: '0501234567' }) @IsOptional() @IsString() @IsSaudiPhone() phone?: string | null;
 }
 
 @ApiTags('Customers')

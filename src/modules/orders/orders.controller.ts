@@ -48,6 +48,7 @@ import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-a
 import { OptionalJwtAuthGuard } from '../../common/auth/optional-jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequireActor, RequirePermissions } from '../../common/auth/permissions.decorator';
+import { IsSaudiPhone } from '../../common/validators/saudi.validators';
 import { OrdersService } from './orders.service';
 
 const MAX_RECEIPT_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -121,7 +122,7 @@ class CreateOrderDto {
   // Storefront direct checkout fields
   @ApiPropertyOptional({ example: 'أحمد العتيبي' }) @IsOptional() @IsString() customerName?: string;
   @ApiPropertyOptional({ example: 'ahmed@example.com' }) @IsOptional() @IsEmail() customerEmail?: string;
-  @ApiPropertyOptional({ example: '+966500000000' }) @IsOptional() @IsString() customerPhone?: string;
+  @ApiPropertyOptional({ example: '0501234567' }) @IsOptional() @IsString() @IsSaudiPhone() customerPhone?: string;
   @ApiPropertyOptional({ example: 'Riyadh' }) @IsOptional() @IsString() city?: string;
   @ApiPropertyOptional({ example: 'King Fahd Rd, Bldg 12' }) @IsOptional() @IsString() address?: string;
   @ApiPropertyOptional({ example: 'cod' }) @IsOptional() @IsString() paymentMethodKey?: string;

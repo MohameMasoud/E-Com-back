@@ -1,14 +1,15 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEmail, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsEmail, IsIn, IsOptional, IsString, IsUUID, MinLength } from 'class-validator';
+import { IsOtpCode, IsSaudiPhone, IsStrongPassword } from '../../../common/validators/saudi.validators';
 
 export class RegisterCustomerDto {
   @ApiProperty()
   @IsEmail()
   email!: string;
 
-  @ApiProperty()
+  @ApiProperty({ description: 'At least 8 characters with letters and numbers' })
   @IsString()
-  @MinLength(8)
+  @IsStrongPassword()
   password!: string;
 
   @ApiProperty()
@@ -21,9 +22,10 @@ export class RegisterCustomerDto {
   @MinLength(1)
   lastName!: string;
 
-  @ApiPropertyOptional()
+  @ApiPropertyOptional({ example: '0501234567' })
   @IsOptional()
   @IsString()
+  @IsSaudiPhone()
   phone?: string;
 }
 
@@ -43,4 +45,35 @@ export class RefreshTokenDto {
   @IsOptional()
   @IsString()
   refreshToken?: string;
+}
+
+export class OtpSendDto {
+  @ApiProperty({ enum: ['sms', 'email'] })
+  @IsIn(['sms', 'email'])
+  channel!: 'sms' | 'email';
+
+  @ApiProperty({ example: '0501234567' })
+  @IsString()
+  @MinLength(3)
+  identifier!: string;
+}
+
+export class OtpVerifyDto {
+  @ApiProperty({ enum: ['sms', 'email'] })
+  @IsIn(['sms', 'email'])
+  channel!: 'sms' | 'email';
+
+  @ApiProperty({ example: '0501234567' })
+  @IsString()
+  @MinLength(3)
+  identifier!: string;
+
+  @ApiProperty({ format: 'uuid' })
+  @IsUUID()
+  challengeId!: string;
+
+  @ApiProperty({ example: '123456' })
+  @IsString()
+  @IsOtpCode()
+  code!: string;
 }

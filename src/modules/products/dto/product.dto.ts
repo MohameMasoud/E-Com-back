@@ -11,6 +11,7 @@ import {
   Matches,
   Min,
   Validate,
+  type ValidationArguments,
   ValidatorConstraint,
   ValidatorConstraintInterface,
 } from 'class-validator';
@@ -51,6 +52,36 @@ class SafeImageUrlConstraint implements ValidatorConstraintInterface {
   }
 }
 
+@ValidatorConstraint({ name: 'positiveMoney', async: false })
+class PositiveMoneyConstraint implements ValidatorConstraintInterface {
+  validate(value: unknown): boolean {
+    if (typeof value !== 'string') return false;
+    const num = Number(value);
+    return Number.isFinite(num) && num > 0;
+  }
+
+  defaultMessage(): string {
+    return 'regularPrice must be greater than 0';
+  }
+}
+
+@ValidatorConstraint({ name: 'salePriceLessThanRegular', async: false })
+class SalePriceLessThanRegularConstraint implements ValidatorConstraintInterface {
+  validate(value: unknown, args: ValidationArguments): boolean {
+    if (value === undefined || value === null || value === '') return true;
+    const obj = args.object as { regularPrice?: string };
+    if (!obj.regularPrice) return true;
+    const sale = Number(value);
+    const regular = Number(obj.regularPrice);
+    if (!Number.isFinite(sale) || !Number.isFinite(regular)) return false;
+    return sale >= 0 && sale < regular;
+  }
+
+  defaultMessage(): string {
+    return 'salePrice must be non-negative and strictly less than regularPrice';
+  }
+}
+
 export class CreateProductDto {
   @ApiProperty() @IsString() slug!: string;
   @ApiProperty() @IsString() sku!: string;
@@ -65,6 +96,7 @@ export class CreateProductDto {
   @Transform(toMoneyString)
   @IsString()
   @Matches(DECIMAL_MONEY, { message: 'regularPrice must be a valid decimal string (e.g. 199.50)' })
+  @Validate(PositiveMoneyConstraint)
   regularPrice!: string;
 
   @ApiPropertyOptional({ example: '149.00' })
@@ -72,6 +104,7 @@ export class CreateProductDto {
   @Transform(toMoneyString)
   @IsString()
   @Matches(DECIMAL_MONEY, { message: 'salePrice must be a valid decimal string (e.g. 149.00)' })
+  @Validate(SalePriceLessThanRegularConstraint)
   salePrice?: string | null;
 
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(0) initialStock?: number;
@@ -118,6 +151,7 @@ export class UpdateProductDto {
   @Transform(toMoneyString)
   @IsString()
   @Matches(DECIMAL_MONEY)
+  @Validate(PositiveMoneyConstraint)
   regularPrice?: string;
 
   @ApiPropertyOptional()
@@ -125,6 +159,7 @@ export class UpdateProductDto {
   @Transform(toMoneyString)
   @IsString()
   @Matches(DECIMAL_MONEY)
+  @Validate(SalePriceLessThanRegularConstraint)
   salePrice?: string | null;
 
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(0) initialStock?: number;
