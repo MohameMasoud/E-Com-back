@@ -7,6 +7,18 @@ const fallbackJwtRefreshSecret = randomBytes(32).toString('hex');
 const emptyToUndefined = (val: unknown) =>
   typeof val === 'string' && val.trim() === '' ? undefined : val;
 
+const originListSchema = z
+  .string()
+  .refine(
+    (val) =>
+      val
+        .split(',')
+        .map((entry) => entry.trim())
+        .filter(Boolean)
+        .every((entry) => z.string().url().safeParse(entry).success),
+    'Must be a valid URL or comma-separated list of valid URLs',
+  );
+
 export const envSchema = z.object({
   APP_ENV: z.preprocess(
     emptyToUndefined,
@@ -18,11 +30,11 @@ export const envSchema = z.object({
   ),
   FRONTEND_URL: z.preprocess(
     emptyToUndefined,
-    z.string().url().default('http://localhost:3001'),
+    originListSchema.default('http://localhost:3000'),
   ),
   DASHBOARD_URL: z.preprocess(
     emptyToUndefined,
-    z.string().url().default('http://localhost:5173'),
+    originListSchema.default('http://localhost:3000'),
   ),
   DATABASE_URL: z.string().optional().default(''),
   DIRECT_DATABASE_URL: z.string().optional().default(''),

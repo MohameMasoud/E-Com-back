@@ -20,11 +20,24 @@ async function bootstrap(): Promise<void> {
   const frontendUrl = config.get('FRONTEND_URL', { infer: true });
   const dashboardUrl = config.get('DASHBOARD_URL', { infer: true });
 
+  const allowedOrigins = Array.from(
+    new Set(
+      [
+        frontendUrl,
+        dashboardUrl,
+        ...(env !== 'production' ? ['http://localhost:3000'] : []),
+      ]
+        .flatMap((value) => value.split(','))
+        .map((origin) => origin.trim())
+        .filter(Boolean),
+    ),
+  );
+
   app.use(helmet());
   app.use(cookieParser());
   app.setGlobalPrefix('api/v1');
   app.enableCors({
-    origin: [frontendUrl, dashboardUrl],
+    origin: allowedOrigins,
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
   });
