@@ -1,13 +1,20 @@
-import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { OrderStatus, Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { CartService } from '../cart/cart.service';
+import { PaymentGatewaysService } from '../payments/payment-gateways.service';
+import { ShippingConfigService } from '../shipping/shipping-config.service';
 
 const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  PENDING: ['CONFIRMED', 'CANCELLED'],
-  CONFIRMED: ['PROCESSING', 'CANCELLED'],
+  PENDING: ['CONFIRMED', 'PROCESSING', 'CANCELLED'],
+  CONFIRMED: ['PROCESSING', 'COMPLETED', 'CANCELLED'],
   PROCESSING: ['COMPLETED', 'CANCELLED'],
   COMPLETED: ['RETURNED'],
   CANCELLED: [],
@@ -16,13 +23,267 @@ const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
 
 const RESERVATION_TTL_MINUTES = 15;
 
+export interface CreateDirectOrderInput {
+  customerName: string;
+  customerEmail: string;
+  customerPhone: string;
+  city: string;
+  address: string;
+  paymentMethodKey: string;
+  shippingMode: 'manual' | 'carrier';
+  carrierKey?: string;
+  promoCode?: string;
+  customerNote?: string;
+  items: Array<{ sku: string; qty: number }>;
+  customerId?: string | null;
+}
+
 @Injectable()
 export class OrdersService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly inventoryService: InventoryService,
     private readonly cartService: CartService,
+    private readonly shippingConfigService: ShippingConfigService,
+    private readonly paymentGatewaysService: PaymentGatewaysService,
   ) {}
+
+  async createDirectOrder(input: CreateDirectOrderInput) {
+    if (!input.items?.length) {
+      throw new BadRequestException('Order must contain at least one item');
+    }
+
+    // Aggregate quantities by SKU
+    const qtyBySku = new Map<string, number>();
+    for (const row of input.items) {
+      const sku = row.sku.trim();
+      if (!sku || !Number.isInteger(row.qty) || row.qty <= 0) {
+        throw new BadRequestException(`Invalid item entry for SKU "${row.sku}"`);
+      }
+      qtyBySku.set(sku, (qtyBySku.get(sku) ?? 0) + row.qty);
+    }
+
+    const skus = Array.from(qtyBySku.keys());
+    const products = await this.prisma.product.findMany({
+      where: { sku: { in: skus }, status: 'PUBLISHED' },
+      include: { inventory: true },
+    });
+
+    if (products.length !== skus.length) {
+      const found = new Set(products.map((p) => p.sku));
+      const missing = skus.filter((s) => !found.has(s));
+      throw new NotFoundException(`Product SKU(s) not found or unavailable: ${missing.join(', ')}`);
+    }
+
+    // Tax config (defaults to SA 15% VAT inclusive)
+    const taxConfig = await this.prisma.taxConfiguration.findFirst({
+      where: { countryCode: 'SA', isDefault: true, isActive: true },
+    });
+    const taxRate = taxConfig?.taxRate ?? new Prisma.Decimal('0.1500');
+    const isTaxInclusive = taxConfig?.isTaxInclusive ?? true;
+
+    // Server-authoritative item totals
+    let subtotal = new Prisma.Decimal(0);
+    const lineItems = products.map((product) => {
+      const qty = qtyBySku.get(product.sku)!;
+      const unitPrice = product.salePrice ?? product.regularPrice;
+      const lineTotal = unitPrice.mul(qty).toDecimalPlaces(2);
+      const taxAmount = isTaxInclusive
+        ? lineTotal.sub(lineTotal.div(new Prisma.Decimal(1).add(taxRate)).toDecimalPlaces(2))
+        : lineTotal.mul(taxRate).toDecimalPlaces(2);
+
+      subtotal = subtotal.add(lineTotal);
+
+      return {
+        productId: product.id,
+        productNameAr: product.nameAr,
+        productNameEn: product.nameEn,
+        sku: product.sku,
+        unitPrice,
+        quantity: qty,
+        taxRate,
+        taxAmount: taxAmount.toDecimalPlaces(2),
+        lineTotal,
+        trackInventory: product.trackInventory,
+      };
+    });
+
+    // Optional coupon validation
+    let discountTotal = new Prisma.Decimal(0);
+    let appliedCoupon: { id: string; code: string } | null = null;
+    if (input.promoCode?.trim()) {
+      const code = input.promoCode.trim().toUpperCase();
+      const now = new Date();
+      const coupon = await this.prisma.coupon.findUnique({ where: { code } });
+      if (!coupon || !coupon.isActive) {
+        throw new BadRequestException('Invalid or inactive promo code');
+      }
+      if (coupon.startsAt && coupon.startsAt > now) {
+        throw new BadRequestException('Promo code is not active yet');
+      }
+      if (coupon.expiresAt && coupon.expiresAt < now) {
+        throw new BadRequestException('Promo code has expired');
+      }
+      if (coupon.usageLimit !== null && coupon.usedCount >= coupon.usageLimit) {
+        throw new BadRequestException('Promo code usage limit reached');
+      }
+      if (coupon.minOrderAmount && subtotal.lt(coupon.minOrderAmount)) {
+        throw new BadRequestException(
+          `Minimum order amount for promo code is ${coupon.minOrderAmount.toFixed(2)} SAR`,
+        );
+      }
+
+      if (coupon.type === 'FIXED') {
+        discountTotal = Prisma.Decimal.min(coupon.value, subtotal);
+      } else if (coupon.type === 'PERCENTAGE') {
+        discountTotal = subtotal.mul(coupon.value).div(100).toDecimalPlaces(2);
+        if (coupon.maxDiscountAmount) {
+          discountTotal = Prisma.Decimal.min(discountTotal, coupon.maxDiscountAmount);
+        }
+      }
+      appliedCoupon = { id: coupon.id, code: coupon.code };
+    }
+
+    const discountedSubtotal = Prisma.Decimal.max(new Prisma.Decimal(0), subtotal.sub(discountTotal));
+
+    // Validate shipping config & compute server-authoritative shipping cost
+    const shippingCfg = await this.shippingConfigService.getPublicConfig();
+    let shippingTotal = new Prisma.Decimal(0);
+    let resolvedCarrierName = shippingCfg.manual.labelEn;
+
+    if (input.shippingMode === 'carrier') {
+      const key = input.carrierKey?.trim().toLowerCase();
+      const carrier =
+        shippingCfg.carriers.find((c) => c.key === key) ??
+        shippingCfg.carriers.find((c) => c.isDefault) ??
+        shippingCfg.carriers[0];
+      if (!carrier) {
+        throw new BadRequestException('No shipping carrier is currently enabled');
+      }
+      resolvedCarrierName = carrier.nameEn;
+      const freeThreshold = carrier.freeShippingThreshold;
+      shippingTotal =
+        freeThreshold !== null && discountedSubtotal.gte(freeThreshold)
+          ? new Prisma.Decimal(0)
+          : new Prisma.Decimal(carrier.flatRate);
+    } else {
+      const freeThreshold = shippingCfg.manual.freeShippingThreshold;
+      shippingTotal =
+        freeThreshold !== null && discountedSubtotal.gte(freeThreshold)
+          ? new Prisma.Decimal(0)
+          : new Prisma.Decimal(shippingCfg.manual.flatRate);
+    }
+
+    // Validate payment method key & compute optional payment fee surcharge
+    const enabledGateways = await this.paymentGatewaysService.listPublic();
+    const selectedGateway = enabledGateways.find(
+      (g) => g.key.toLowerCase() === input.paymentMethodKey.trim().toLowerCase(),
+    );
+    const paymentFee = selectedGateway
+      ? new Prisma.Decimal(selectedGateway.feeFixed)
+          .add(discountedSubtotal.mul(selectedGateway.feePercent).div(100))
+          .toDecimalPlaces(2)
+      : new Prisma.Decimal(0);
+
+    const taxTotal = lineItems
+      .reduce((acc, item) => acc.add(item.taxAmount), new Prisma.Decimal(0))
+      .toDecimalPlaces(2);
+    const baseTotal = isTaxInclusive ? discountedSubtotal : discountedSubtotal.add(taxTotal);
+    const grandTotal = baseTotal.add(shippingTotal).add(paymentFee).toDecimalPlaces(2);
+
+    const orderNumber = `ORD-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${randomBytes(3).toString('hex').toUpperCase()}`;
+    const reservationExpiresAt = new Date(Date.now() + RESERVATION_TTL_MINUTES * 60 * 1000);
+
+    const shippingAddressSnap = {
+      recipient: input.customerName.trim(),
+      customerName: input.customerName.trim(),
+      email: input.customerEmail.trim().toLowerCase(),
+      phone: input.customerPhone.trim(),
+      city: input.city.trim(),
+      street: input.address.trim(),
+      address: input.address.trim(),
+      paymentMethodKey: input.paymentMethodKey.trim().toLowerCase(),
+      paymentFee: paymentFee.toFixed(2),
+      shippingMode: input.shippingMode,
+      carrierKey: input.carrierKey?.trim().toLowerCase() ?? null,
+      carrierName: resolvedCarrierName,
+      promoCode: appliedCoupon?.code ?? null,
+    };
+
+    return this.prisma.$transaction(async (tx) => {
+      const order = await tx.order.create({
+        data: {
+          orderNumber,
+          customerId: input.customerId ?? null,
+          guestEmail: input.customerEmail.trim().toLowerCase(),
+          guestPhone: input.customerPhone.trim(),
+          countryCode: 'SA',
+          currencyCode: 'SAR',
+          orderStatus: 'PENDING',
+          paymentStatus: 'PENDING',
+          shippingStatus: 'NOT_SHIPPED',
+          subtotal,
+          discountTotal,
+          shippingTotal,
+          taxTotal,
+          grandTotal,
+          shippingAddressSnap,
+          reservationExpiresAt,
+          customerNote: input.customerNote ?? null,
+          items: {
+            create: lineItems.map(({ trackInventory: _omit, ...item }) => item),
+          },
+          statusHistory: {
+            create: {
+              domain: 'ORDER',
+              fromStatus: 'NONE',
+              toStatus: 'PENDING',
+              note: 'تم إنشاء الطلب بنجاح',
+              actorId: input.customerId ?? null,
+            },
+          },
+        },
+        include: {
+          items: true,
+          statusHistory: { orderBy: { createdAt: 'desc' } },
+        },
+      });
+
+      for (const item of lineItems) {
+        if (!item.trackInventory) continue;
+        await this.inventoryService.reserveStock(
+          {
+            productId: item.productId,
+            variantId: null,
+            quantity: item.quantity,
+            referenceId: order.orderNumber,
+            actorId: input.customerId ?? null,
+          },
+          tx,
+        );
+      }
+
+      if (appliedCoupon) {
+        await tx.coupon.update({
+          where: { id: appliedCoupon.id },
+          data: { usedCount: { increment: 1 } },
+        });
+        await tx.couponUsage.create({
+          data: {
+            couponId: appliedCoupon.id,
+            orderId: order.id,
+            customerId: input.customerId ?? null,
+            discount: discountTotal,
+          },
+        });
+      }
+
+      return {
+        ...order,
+        timeline: order.statusHistory,
+      };
+    });
+  }
 
   async createOrderFromCart(
     customerId: string,
@@ -91,7 +352,7 @@ export class OrdersService {
             },
           },
         },
-        include: { items: true },
+        include: { items: true, statusHistory: { orderBy: { createdAt: 'desc' } } },
       });
 
       // Atomic reservation for every line item (rolls back whole order on insufficient stock)
@@ -111,7 +372,7 @@ export class OrdersService {
       // Clear customer cart items inside the same transaction
       await tx.cartItem.deleteMany({ where: { cartId: cart.cartId } });
 
-      return order;
+      return { ...order, timeline: order.statusHistory };
     });
   }
 
@@ -128,11 +389,13 @@ export class OrdersService {
       });
       if (!order) throw new NotFoundException('Order not found');
 
-      const allowed = ALLOWED_ORDER_TRANSITIONS[order.orderStatus] ?? [];
-      if (!allowed.includes(nextStatus)) {
-        throw new ConflictException(
-          `Invalid order status transition from ${order.orderStatus} to ${nextStatus}`,
-        );
+      if (order.orderStatus !== nextStatus) {
+        const allowed = ALLOWED_ORDER_TRANSITIONS[order.orderStatus] ?? [];
+        if (!allowed.includes(nextStatus)) {
+          throw new ConflictException(
+            `Invalid order status transition from ${order.orderStatus} to ${nextStatus}`,
+          );
+        }
       }
 
       const updated = await tx.order.update({
@@ -146,13 +409,13 @@ export class OrdersService {
           domain: 'ORDER',
           fromStatus: order.orderStatus,
           toStatus: nextStatus,
-          note: note ?? null,
+          note: note?.trim() || null,
           actorId,
         },
       });
 
       // Release reserved stock if cancelled prior to capture/shipment
-      if (nextStatus === 'CANCELLED' && order.paymentStatus !== 'PAID') {
+      if (nextStatus === 'CANCELLED' && order.orderStatus !== 'CANCELLED' && order.paymentStatus !== 'PAID') {
         for (const item of order.items) {
           await this.inventoryService.releaseReservedStock(
             {
@@ -167,8 +430,91 @@ export class OrdersService {
         }
       }
 
-      return updated;
+      const statusHistory = await tx.orderStatusHistory.findMany({
+        where: { orderId },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      return {
+        ...updated,
+        statusHistory,
+        timeline: statusHistory,
+      };
     });
+  }
+
+  async trackOrderByNumber(orderNumberRaw: string) {
+    const orderNumber = orderNumberRaw.trim().toUpperCase();
+    const order = await this.prisma.order.findFirst({
+      where: { orderNumber: { equals: orderNumber, mode: 'insensitive' } },
+      include: {
+        items: true,
+        shipments: {
+          include: { trackingEvents: { orderBy: { occurredAt: 'desc' } } },
+          orderBy: { createdAt: 'desc' },
+        },
+        statusHistory: { orderBy: { createdAt: 'asc' } },
+      },
+    });
+
+    if (!order) {
+      throw new NotFoundException('Order not found');
+    }
+
+    const addressSnap = (order.shippingAddressSnap ?? {}) as Record<string, unknown>;
+    const latestShipment = order.shipments[0] ?? null;
+
+    const timeline = order.statusHistory.map((h) => ({
+      id: h.id,
+      domain: h.domain,
+      fromStatus: h.fromStatus,
+      toStatus: h.toStatus,
+      note: h.note,
+      createdAt: h.createdAt,
+    }));
+
+    return {
+      orderNumber: order.orderNumber,
+      orderStatus: order.orderStatus,
+      paymentStatus: order.paymentStatus,
+      shippingStatus: order.shippingStatus,
+      currencyCode: order.currencyCode,
+      subtotal: order.subtotal,
+      discountTotal: order.discountTotal,
+      shippingTotal: order.shippingTotal,
+      taxTotal: order.taxTotal,
+      grandTotal: order.grandTotal,
+      placedAt: order.placedAt,
+      updatedAt: order.updatedAt,
+      city: typeof addressSnap.city === 'string' ? addressSnap.city : null,
+      shippingMode: typeof addressSnap.shippingMode === 'string' ? addressSnap.shippingMode : null,
+      paymentMethodKey:
+        typeof addressSnap.paymentMethodKey === 'string' ? addressSnap.paymentMethodKey : null,
+      carrierKey: typeof addressSnap.carrierKey === 'string' ? addressSnap.carrierKey : null,
+      carrierName:
+        latestShipment?.carrierName ??
+        (typeof addressSnap.carrierName === 'string' ? addressSnap.carrierName : null),
+      trackingNumber: latestShipment?.trackingNumber ?? null,
+      items: order.items.map((item) => ({
+        sku: item.sku,
+        productNameAr: item.productNameAr,
+        productNameEn: item.productNameEn,
+        unitPrice: item.unitPrice,
+        quantity: item.quantity,
+        lineTotal: item.lineTotal,
+      })),
+      shipments: order.shipments.map((s) => ({
+        id: s.id,
+        carrierName: s.carrierName,
+        trackingNumber: s.trackingNumber,
+        status: s.status,
+        shippedAt: s.shippedAt,
+        deliveredAt: s.deliveredAt,
+        trackingEvents: s.trackingEvents,
+      })),
+      statusHistory: timeline,
+      timeline,
+    };
   }
 
   /**

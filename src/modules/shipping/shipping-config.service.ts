@@ -1,0 +1,376 @@
+import { BadRequestException, Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
+import { PrismaService } from '../../database/prisma.service';
+import { AramexShippingProvider } from './providers/carriers/aramex.provider';
+import { DhlShippingProvider } from './providers/carriers/dhl.provider';
+import { RedboxShippingProvider } from './providers/carriers/redbox.provider';
+import { SmsaShippingProvider } from './providers/carriers/smsa.provider';
+import { SplShippingProvider } from './providers/carriers/spl.provider';
+import type { BaseCarrierShippingAdapter } from './providers/carriers/base-carrier.provider';
+
+export type ShippingPlatformMode = 'manual' | 'carrier' | 'hybrid';
+export type CarrierMode = 'test' | 'live';
+
+export interface ManualShippingConfig {
+  enabled: boolean;
+  labelAr: string;
+  labelEn: string;
+  flatRate: number;
+  freeShippingThreshold: number | null;
+  estimatedDaysMin: number;
+  estimatedDaysMax: number;
+  notes?: string;
+}
+
+export interface StoredCarrierConfig {
+  key: 'aramex' | 'smsa' | 'dhl' | 'spl' | 'redbox';
+  nameAr: string;
+  nameEn: string;
+  enabled: boolean;
+  isDefault: boolean;
+  mode: CarrierMode;
+  flatRate: number;
+  freeShippingThreshold: number | null;
+  estimatedDaysMin: number;
+  estimatedDaysMax: number;
+}
+
+export interface AdminCarrierConfig extends StoredCarrierConfig {
+  configuredOnBackend: boolean;
+}
+
+export interface ShippingConfigPublic {
+  mode: ShippingPlatformMode;
+  manual: ManualShippingConfig;
+  carriers: StoredCarrierConfig[];
+}
+
+export interface ShippingConfigAdmin {
+  mode: ShippingPlatformMode;
+  manual: ManualShippingConfig;
+  carriers: AdminCarrierConfig[];
+}
+
+const SETTING_KEY = 'shipping_config';
+
+const DEFAULT_MANUAL_CONFIG: ManualShippingConfig = {
+  enabled: true,
+  labelAr: 'شحن قياسي (مندوب المتجر)',
+  labelEn: 'Standard Manual Shipping',
+  flatRate: 25,
+  freeShippingThreshold: 300,
+  estimatedDaysMin: 2,
+  estimatedDaysMax: 5,
+  notes: '',
+};
+
+const DEFAULT_CARRIERS: StoredCarrierConfig[] = [
+  {
+    key: 'aramex',
+    nameAr: 'أرامكس (Aramex)',
+    nameEn: 'Aramex',
+    enabled: false,
+    isDefault: false,
+    mode: 'test',
+    flatRate: 28,
+    freeShippingThreshold: 350,
+    estimatedDaysMin: 2,
+    estimatedDaysMax: 4,
+  },
+  {
+    key: 'smsa',
+    nameAr: 'سمسا إكسبرس (SMSA)',
+    nameEn: 'SMSA Express',
+    enabled: false,
+    isDefault: false,
+    mode: 'test',
+    flatRate: 25,
+    freeShippingThreshold: 300,
+    estimatedDaysMin: 1,
+    estimatedDaysMax: 3,
+  },
+  {
+    key: 'dhl',
+    nameAr: 'دي إتش إل (DHL)',
+    nameEn: 'DHL Express',
+    enabled: false,
+    isDefault: false,
+    mode: 'test',
+    flatRate: 45,
+    freeShippingThreshold: 500,
+    estimatedDaysMin: 1,
+    estimatedDaysMax: 2,
+  },
+  {
+    key: 'spl',
+    nameAr: 'سبل - البريد السعودي (SPL)',
+    nameEn: 'SPL (Saudi Post)',
+    enabled: false,
+    isDefault: false,
+    mode: 'test',
+    flatRate: 20,
+    freeShippingThreshold: 300,
+    estimatedDaysMin: 3,
+    estimatedDaysMax: 6,
+  },
+  {
+    key: 'redbox',
+    nameAr: 'ريد بوكس (RedBox)',
+    nameEn: 'RedBox',
+    enabled: false,
+    isDefault: false,
+    mode: 'test',
+    flatRate: 18,
+    freeShippingThreshold: 250,
+    estimatedDaysMin: 2,
+    estimatedDaysMax: 4,
+  },
+];
+
+@Injectable()
+export class ShippingConfigService {
+  private readonly carrierAdapters: Map<string, BaseCarrierShippingAdapter>;
+
+  constructor(
+    private readonly prisma: PrismaService,
+    aramex: AramexShippingProvider,
+    smsa: SmsaShippingProvider,
+    dhl: DhlShippingProvider,
+    spl: SplShippingProvider,
+    redbox: RedboxShippingProvider,
+  ) {
+    this.carrierAdapters = new Map<string, BaseCarrierShippingAdapter>([
+      [aramex.providerKey, aramex],
+      [smsa.providerKey, smsa],
+      [dhl.providerKey, dhl],
+      [spl.providerKey, spl],
+      [redbox.providerKey, redbox],
+    ]);
+  }
+
+  private async readRaw(): Promise<{
+    mode: ShippingPlatformMode;
+    manual: ManualShippingConfig;
+    carriers: StoredCarrierConfig[];
+  }> {
+    const setting = await this.prisma.storeSetting.findUnique({
+      where: { key: SETTING_KEY },
+      select: { value: true },
+    });
+
+    const raw = (setting?.value ?? {}) as {
+      mode?: unknown;
+      manual?: Partial<ManualShippingConfig>;
+      carriers?: Array<Partial<StoredCarrierConfig>>;
+    };
+
+    const mode: ShippingPlatformMode =
+      raw.mode === 'carrier' || raw.mode === 'hybrid' || raw.mode === 'manual'
+        ? raw.mode
+        : 'manual';
+
+    const manual: ManualShippingConfig = {
+      enabled: raw.manual?.enabled ?? DEFAULT_MANUAL_CONFIG.enabled,
+      labelAr: raw.manual?.labelAr?.trim() || DEFAULT_MANUAL_CONFIG.labelAr,
+      labelEn: raw.manual?.labelEn?.trim() || DEFAULT_MANUAL_CONFIG.labelEn,
+      flatRate:
+        typeof raw.manual?.flatRate === 'number' && Number.isFinite(raw.manual.flatRate)
+          ? Math.max(0, raw.manual.flatRate)
+          : DEFAULT_MANUAL_CONFIG.flatRate,
+      freeShippingThreshold:
+        raw.manual?.freeShippingThreshold === null
+          ? null
+          : typeof raw.manual?.freeShippingThreshold === 'number' &&
+              Number.isFinite(raw.manual.freeShippingThreshold)
+            ? Math.max(0, raw.manual.freeShippingThreshold)
+            : DEFAULT_MANUAL_CONFIG.freeShippingThreshold,
+      estimatedDaysMin:
+        typeof raw.manual?.estimatedDaysMin === 'number'
+          ? Math.max(0, Math.floor(raw.manual.estimatedDaysMin))
+          : DEFAULT_MANUAL_CONFIG.estimatedDaysMin,
+      estimatedDaysMax:
+        typeof raw.manual?.estimatedDaysMax === 'number'
+          ? Math.max(0, Math.floor(raw.manual.estimatedDaysMax))
+          : DEFAULT_MANUAL_CONFIG.estimatedDaysMax,
+      notes: typeof raw.manual?.notes === 'string' ? raw.manual.notes : '',
+    };
+
+    const rawByKey = new Map<string, Partial<StoredCarrierConfig>>();
+    if (Array.isArray(raw.carriers)) {
+      for (const c of raw.carriers) {
+        if (c && typeof c.key === 'string') {
+          rawByKey.set(c.key.trim().toLowerCase(), c);
+        }
+      }
+    }
+
+    const carriers: StoredCarrierConfig[] = DEFAULT_CARRIERS.map((def) => {
+      const saved = rawByKey.get(def.key);
+      return {
+        key: def.key,
+        nameAr: saved?.nameAr?.trim() || def.nameAr,
+        nameEn: saved?.nameEn?.trim() || def.nameEn,
+        enabled: typeof saved?.enabled === 'boolean' ? saved.enabled : def.enabled,
+        isDefault: typeof saved?.isDefault === 'boolean' ? saved.isDefault : def.isDefault,
+        mode: saved?.mode === 'live' ? 'live' : saved?.mode === 'test' ? 'test' : def.mode,
+        flatRate:
+          typeof saved?.flatRate === 'number' && Number.isFinite(saved.flatRate)
+            ? Math.max(0, saved.flatRate)
+            : def.flatRate,
+        freeShippingThreshold:
+          saved?.freeShippingThreshold === null
+            ? null
+            : typeof saved?.freeShippingThreshold === 'number' &&
+                Number.isFinite(saved.freeShippingThreshold)
+              ? Math.max(0, saved.freeShippingThreshold)
+              : def.freeShippingThreshold,
+        estimatedDaysMin:
+          typeof saved?.estimatedDaysMin === 'number'
+            ? Math.max(0, Math.floor(saved.estimatedDaysMin))
+            : def.estimatedDaysMin,
+        estimatedDaysMax:
+          typeof saved?.estimatedDaysMax === 'number'
+            ? Math.max(0, Math.floor(saved.estimatedDaysMax))
+            : def.estimatedDaysMax,
+      };
+    });
+
+    return { mode, manual, carriers };
+  }
+
+  async getAdminConfig(): Promise<ShippingConfigAdmin> {
+    const raw = await this.readRaw();
+    return {
+      mode: raw.mode,
+      manual: raw.manual,
+      carriers: raw.carriers.map((carrier) => ({
+        ...carrier,
+        configuredOnBackend:
+          this.carrierAdapters.get(carrier.key)?.isConfiguredOnBackend() ?? false,
+      })),
+    };
+  }
+
+  async getPublicConfig(): Promise<ShippingConfigPublic> {
+    const raw = await this.readRaw();
+    return {
+      mode: raw.mode,
+      manual: raw.manual,
+      carriers: raw.mode === 'manual' ? [] : raw.carriers.filter((c) => c.enabled),
+    };
+  }
+
+  async updateConfig(input: {
+    mode?: ShippingPlatformMode;
+    manual?: Partial<ManualShippingConfig>;
+    carriers?: Array<{
+      key: string;
+      enabled?: boolean;
+      isDefault?: boolean;
+      mode?: CarrierMode;
+      flatRate?: number;
+      freeShippingThreshold?: number | null;
+      estimatedDaysMin?: number;
+      estimatedDaysMax?: number;
+      nameAr?: string;
+      nameEn?: string;
+    }>;
+  }): Promise<ShippingConfigAdmin> {
+    const current = await this.readRaw();
+    const allowedKeys = new Set<string>(DEFAULT_CARRIERS.map((c) => c.key));
+
+    const nextMode: ShippingPlatformMode = input.mode ?? current.mode;
+    const nextManual: ManualShippingConfig = {
+      ...current.manual,
+      ...(input.manual ?? {}),
+      flatRate:
+        input.manual?.flatRate !== undefined
+          ? Math.max(0, Number(input.manual.flatRate))
+          : current.manual.flatRate,
+      freeShippingThreshold:
+        input.manual?.freeShippingThreshold === null
+          ? null
+          : input.manual?.freeShippingThreshold !== undefined
+            ? Math.max(0, Number(input.manual.freeShippingThreshold))
+            : current.manual.freeShippingThreshold,
+    };
+
+    const nextByKey = new Map(current.carriers.map((c) => [c.key, c]));
+    if (Array.isArray(input.carriers)) {
+      for (const item of input.carriers) {
+        const key = item.key.trim().toLowerCase();
+        if (!allowedKeys.has(key)) {
+          throw new BadRequestException(`Unknown shipping carrier key "${item.key}"`);
+        }
+        const existing = nextByKey.get(key as StoredCarrierConfig['key'])!;
+        nextByKey.set(existing.key, {
+          ...existing,
+          nameAr: item.nameAr?.trim() || existing.nameAr,
+          nameEn: item.nameEn?.trim() || existing.nameEn,
+          enabled: item.enabled ?? existing.enabled,
+          isDefault: item.isDefault ?? existing.isDefault,
+          mode: item.mode ?? existing.mode,
+          flatRate:
+            item.flatRate !== undefined ? Math.max(0, Number(item.flatRate)) : existing.flatRate,
+          freeShippingThreshold:
+            item.freeShippingThreshold === null
+              ? null
+              : item.freeShippingThreshold !== undefined
+                ? Math.max(0, Number(item.freeShippingThreshold))
+                : existing.freeShippingThreshold,
+          estimatedDaysMin:
+            item.estimatedDaysMin !== undefined
+              ? Math.max(0, Math.floor(item.estimatedDaysMin))
+              : existing.estimatedDaysMin,
+          estimatedDaysMax:
+            item.estimatedDaysMax !== undefined
+              ? Math.max(0, Math.floor(item.estimatedDaysMax))
+              : existing.estimatedDaysMax,
+        });
+      }
+    }
+
+    const nextCarriers = DEFAULT_CARRIERS.map((d) => nextByKey.get(d.key)!);
+
+    // Ensure at most one enabled carrier is default
+    let defaultAssigned = false;
+    for (const c of nextCarriers) {
+      if (!c.enabled) {
+        c.isDefault = false;
+      } else if (c.isDefault && !defaultAssigned) {
+        defaultAssigned = true;
+      } else {
+        c.isDefault = false;
+      }
+    }
+    if (!defaultAssigned) {
+      const firstEnabled = nextCarriers.find((c) => c.enabled);
+      if (firstEnabled) firstEnabled.isDefault = true;
+    }
+
+    await this.prisma.storeSetting.upsert({
+      where: { key: SETTING_KEY },
+      update: {
+        value: {
+          mode: nextMode,
+          manual: nextManual,
+          carriers: nextCarriers,
+        } as unknown as Prisma.InputJsonValue,
+        isPublic: false,
+        description: 'Shipping mode, manual settings, and multi-carrier configuration (non-secret)',
+      },
+      create: {
+        key: SETTING_KEY,
+        value: {
+          mode: nextMode,
+          manual: nextManual,
+          carriers: nextCarriers,
+        } as unknown as Prisma.InputJsonValue,
+        isPublic: false,
+        description: 'Shipping mode, manual settings, and multi-carrier configuration (non-secret)',
+      },
+    });
+
+    return this.getAdminConfig();
+  }
+}

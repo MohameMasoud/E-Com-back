@@ -15,11 +15,13 @@ import {
 import type { RawBodyRequest } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { IsOptional, IsString, IsUrl, IsUUID, Matches, MinLength } from 'class-validator';
+import { randomUUID } from 'crypto';
 import type { Request } from 'express';
 import { PrismaService } from '../../database/prisma.service';
 import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequireActor, RequirePermissions } from '../../common/auth/permissions.decorator';
+import { PaymentGatewaysService } from './payment-gateways.service';
 import { PaymentsService } from './payments.service';
 
 class InitializePaymentDto {
@@ -36,12 +38,17 @@ class VerifyPaymentDto {
 }
 
 class CreateRefundDto {
-  @ApiProperty() @IsString() @MinLength(8) idempotencyKey!: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(8) idempotencyKey?: string;
   @ApiPropertyOptional({ example: '50.00' })
   @IsOptional()
   @IsString()
   @Matches(/^\d+(\.\d{1,2})?$/)
   amountDecimal?: string;
+  @ApiPropertyOptional({ example: '50.00' })
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d+(\.\d{1,2})?$/)
+  amount?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() reason?: string;
 }
 
@@ -51,7 +58,15 @@ export class PaymentsController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly paymentsService: PaymentsService,
+    private readonly paymentGatewaysService: PaymentGatewaysService,
   ) {}
+
+  @Get('gateways')
+  @ApiOperation({ summary: 'List enabled payment gateways for storefront (no secrets)' })
+  async listPublicGateways() {
+    const data = await this.paymentGatewaysService.listPublic();
+    return { success: true, data };
+  }
 
   @Post('initialize')
   @ApiBearerAuth()
@@ -131,9 +146,9 @@ export class PaymentsController {
   ) {
     const data = await this.paymentsService.createRefund({
       paymentId,
-      amountDecimal: dto.amountDecimal,
+      amountDecimal: dto.amountDecimal ?? dto.amount,
       reason: dto.reason,
-      idempotencyKey: dto.idempotencyKey,
+      idempotencyKey: dto.idempotencyKey ?? `refund-${randomUUID()}`,
       actorId: req.user!.sub,
     });
     return { success: true, data };

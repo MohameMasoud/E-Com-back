@@ -52,6 +52,8 @@ export class ShippingService {
   async createManualShipment(input: {
     orderId: string;
     methodId?: string;
+    carrierKey?: string;
+    providerKey?: string;
     carrierName: string;
     trackingNumber?: string;
     deliveryNotes?: string;
@@ -63,7 +65,8 @@ export class ShippingService {
     });
     if (!order) throw new NotFoundException('Order not found');
 
-    const adapter = this.registry.getAdapter('manual');
+    const adapterKey = (input.providerKey ?? input.carrierKey ?? 'manual').trim().toLowerCase();
+    const adapter = this.registry.getAdapter(adapterKey);
     const createdResult = await adapter.createShipment({
       orderId: input.orderId,
       methodId: input.methodId,
@@ -80,6 +83,7 @@ export class ShippingService {
           methodId: input.methodId ?? null,
           carrierName: createdResult.carrierName,
           trackingNumber: createdResult.trackingNumber ?? null,
+          externalShipmentId: createdResult.externalShipmentId ?? null,
           status: createdResult.status,
           deliveryNotes: input.deliveryNotes ?? null,
           shippedAt: createdResult.status === 'SHIPPED' ? now : null,
@@ -176,12 +180,11 @@ export class ShippingService {
   }
 
   async trackByNumber(trackingNumber: string): Promise<TrackingResult> {
-    const adapter = this.registry.getAdapter('manual');
-    const result = await adapter.trackShipment(trackingNumber);
-    if (!result) {
-      throw new NotFoundException('Tracking number not found');
+    for (const adapter of this.registry.listAll()) {
+      const result = await adapter.trackShipment(trackingNumber);
+      if (result) return result;
     }
-    return result;
+    throw new NotFoundException('Tracking number not found');
   }
 
   createRate(dto: {

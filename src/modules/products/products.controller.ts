@@ -13,22 +13,149 @@ import {
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Prisma } from '@prisma/client';
+import { createHash } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { JwtAuthGuard } from '../../common/auth/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequirePermissions } from '../../common/auth/permissions.decorator';
 import { CreateProductDto, UpdateProductDto } from './dto/product.dto';
 
+function slugify(value: string): string {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9\u0600-\u06ff\s-]/g, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .slice(0, 140) || 'category';
+}
+
+function buildStorageKeyForUrl(url: string): string {
+  const hash = createHash('sha256').update(url).digest('hex').slice(0, 32);
+  return `external-${hash}`;
+}
+
+function mapProductResponse<
+  T extends {
+    images?: Array<{ mediaAsset?: { publicUrl: string } | null }>;
+    categories?: Array<{ category?: { slug: string; nameAr: string; nameEn: string } | null }>;
+    inventory?: { onHandQty: number; reservedQty: number } | null;
+  },
+>(product: T) {
+  const imageUrls = (product.images ?? [])
+    .map((img) => img.mediaAsset?.publicUrl)
+    .filter((url): url is string => Boolean(url));
+  const primaryCategory = product.categories?.[0]?.category;
+  const availableQty = product.inventory
+    ? product.inventory.onHandQty - product.inventory.reservedQty
+    : 0;
+
+  return {
+    ...product,
+    imageUrls,
+    category: primaryCategory?.slug ?? primaryCategory?.nameEn ?? null,
+    availableQty,
+  };
+}
+
 @ApiTags('Products')
 @Controller('products')
 export class ProductsController {
   constructor(private readonly prisma: PrismaService) {}
+
+  private async resolveCategoryIds(
+    tx: Prisma.TransactionClient,
+    categoryIds?: string[],
+    categoryInput?: string,
+  ): Promise<string[] | undefined> {
+    if (categoryIds?.length) {
+      return categoryIds;
+    }
+    if (!categoryInput?.trim()) {
+      return undefined;
+    }
+
+    const raw = categoryInput.trim();
+    const candidateSlug = slugify(raw);
+    const existing = await tx.category.findFirst({
+      where: {
+        OR: [
+          { slug: candidateSlug },
+          { nameEn: { equals: raw, mode: 'insensitive' } },
+          { nameAr: { equals: raw, mode: 'insensitive' } },
+        ],
+      },
+      select: { id: true },
+    });
+
+    if (existing) {
+      return [existing.id];
+    }
+
+    const created = await tx.category.create({
+      data: {
+        slug: candidateSlug,
+        nameAr: raw,
+        nameEn: raw,
+        isActive: true,
+      },
+      select: { id: true },
+    });
+    return [created.id];
+  }
+
+  private async syncProductImages(
+    tx: Prisma.TransactionClient,
+    productId: string,
+    imageUrls: string[],
+    altAr?: string,
+    altEn?: string,
+  ): Promise<void> {
+    await tx.productImage.deleteMany({ where: { productId } });
+
+    for (let index = 0; index < imageUrls.length; index++) {
+      const publicUrl = imageUrls[index]!.trim();
+      if (!publicUrl) continue;
+
+      let mediaAsset = await tx.mediaAsset.findFirst({
+        where: { publicUrl },
+        select: { id: true },
+      });
+
+      if (!mediaAsset) {
+        mediaAsset = await tx.mediaAsset.upsert({
+          where: { storageKey: buildStorageKeyForUrl(publicUrl) },
+          update: { publicUrl },
+          create: {
+            storageProvider: publicUrl.startsWith('/uploads/') ? 'local' : 'external',
+            storageKey: buildStorageKeyForUrl(publicUrl),
+            publicUrl,
+            mimeType: 'image/jpeg',
+            sizeBytes: 0,
+            altAr: altAr ?? null,
+            altEn: altEn ?? null,
+          },
+          select: { id: true },
+        });
+      }
+
+      await tx.productImage.create({
+        data: {
+          productId,
+          mediaAssetId: mediaAsset.id,
+          sortOrder: index,
+          isPrimary: index === 0,
+        },
+      });
+    }
+  }
 
   @Get()
   @ApiOperation({ summary: 'List published products with search, category filter & pagination' })
   async listPublic(
     @Query('search') search?: string,
     @Query('categorySlug') categorySlug?: string,
+    @Query('category') category?: string,
     @Query('page') pageRaw?: string,
     @Query('limit') limitRaw?: string,
   ) {
@@ -45,8 +172,19 @@ export class ProductsController {
       ];
     }
 
-    if (categorySlug?.trim()) {
-      where.categories = { some: { category: { slug: categorySlug.trim() } } };
+    const catFilter = (categorySlug ?? category)?.trim();
+    if (catFilter) {
+      where.categories = {
+        some: {
+          category: {
+            OR: [
+              { slug: catFilter },
+              { nameEn: { equals: catFilter, mode: 'insensitive' } },
+              { nameAr: { equals: catFilter, mode: 'insensitive' } },
+            ],
+          },
+        },
+      };
     }
 
     const [items, total] = await this.prisma.$transaction([
@@ -66,10 +204,7 @@ export class ProductsController {
 
     return {
       success: true,
-      data: items.map((p) => ({
-        ...p,
-        availableQty: p.inventory ? p.inventory.onHandQty - p.inventory.reservedQty : 0,
-      })),
+      data: items.map((p) => mapProductResponse(p)),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -89,7 +224,7 @@ export class ProductsController {
     if (!product || product.status !== 'PUBLISHED') {
       throw new NotFoundException('Product not found');
     }
-    return { success: true, data: product };
+    return { success: true, data: mapProductResponse(product) };
   }
 
   @Post()
@@ -99,10 +234,12 @@ export class ProductsController {
   @ApiOperation({ summary: 'Create a product and initial inventory record (Admin)' })
   async create(@Body() dto: CreateProductDto) {
     const created = await this.prisma.$transaction(async (tx) => {
+      const resolvedCategoryIds = await this.resolveCategoryIds(tx, dto.categoryIds, dto.category);
+
       const product = await tx.product.create({
         data: {
-          slug: dto.slug,
-          sku: dto.sku,
+          slug: dto.slug.trim(),
+          sku: dto.sku.trim(),
           barcode: dto.barcode,
           nameAr: dto.nameAr,
           nameEn: dto.nameEn,
@@ -113,14 +250,28 @@ export class ProductsController {
           weightGrams: dto.weightGrams ?? 0,
           hasVariants: dto.hasVariants ?? false,
           trackInventory: dto.trackInventory ?? true,
+          concentration: dto.concentration ?? null,
+          volumeLabel: dto.volumeLabel ?? null,
+          notesTopAr: dto.notesTopAr ?? null,
+          notesHeartAr: dto.notesHeartAr ?? null,
+          notesBaseAr: dto.notesBaseAr ?? null,
+          notesTopEn: dto.notesTopEn ?? null,
+          notesHeartEn: dto.notesHeartEn ?? null,
+          notesBaseEn: dto.notesBaseEn ?? null,
+          tagAr: dto.tagAr ?? null,
+          tagEn: dto.tagEn ?? null,
           status: dto.status ?? 'DRAFT',
           seoTitle: dto.seoTitle,
           seoDescription: dto.seoDescription,
-          categories: dto.categoryIds?.length
-            ? { create: dto.categoryIds.map((categoryId) => ({ categoryId })) }
+          categories: resolvedCategoryIds?.length
+            ? { create: resolvedCategoryIds.map((categoryId) => ({ categoryId })) }
             : undefined,
         },
       });
+
+      if (dto.imageUrls?.length) {
+        await this.syncProductImages(tx, product.id, dto.imageUrls, dto.nameAr, dto.nameEn);
+      }
 
       if (!product.hasVariants) {
         const initialQty = dto.initialStock ?? 0;
@@ -139,10 +290,17 @@ export class ProductsController {
         }
       }
 
-      return product;
+      return tx.product.findUniqueOrThrow({
+        where: { id: product.id },
+        include: {
+          images: { include: { mediaAsset: true }, orderBy: { sortOrder: 'asc' } },
+          categories: { include: { category: { select: { id: true, slug: true, nameAr: true, nameEn: true } } } },
+          inventory: { select: { onHandQty: true, reservedQty: true } },
+        },
+      });
     });
 
-    return { success: true, data: created };
+    return { success: true, data: mapProductResponse(created) };
   }
 
   @Patch(':id')
@@ -151,21 +309,110 @@ export class ProductsController {
   @RequirePermissions('products.write')
   @ApiOperation({ summary: 'Update a product (Admin)' })
   async update(@Param('id', ParseUUIDPipe) id: string, @Body() dto: UpdateProductDto) {
-    const data: Prisma.ProductUpdateInput = {
-      nameAr: dto.nameAr,
-      nameEn: dto.nameEn,
-      descriptionAr: dto.descriptionAr,
-      descriptionEn: dto.descriptionEn,
-      status: dto.status,
-      seoTitle: dto.seoTitle,
-      seoDescription: dto.seoDescription,
-      ...(dto.regularPrice ? { regularPrice: new Prisma.Decimal(dto.regularPrice) } : {}),
-      ...(dto.salePrice !== undefined
-        ? { salePrice: dto.salePrice ? new Prisma.Decimal(dto.salePrice) : null }
-        : {}),
-    };
-    const updated = await this.prisma.product.update({ where: { id }, data });
-    return { success: true, data: updated };
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const existing = await tx.product.findUnique({ where: { id }, select: { id: true, nameAr: true, nameEn: true } });
+      if (!existing) {
+        throw new NotFoundException('Product not found');
+      }
+
+      const data: Prisma.ProductUpdateInput = {
+        ...(dto.slug !== undefined ? { slug: dto.slug.trim() } : {}),
+        ...(dto.sku !== undefined ? { sku: dto.sku.trim() } : {}),
+        ...(dto.barcode !== undefined ? { barcode: dto.barcode } : {}),
+        ...(dto.nameAr !== undefined ? { nameAr: dto.nameAr } : {}),
+        ...(dto.nameEn !== undefined ? { nameEn: dto.nameEn } : {}),
+        ...(dto.descriptionAr !== undefined ? { descriptionAr: dto.descriptionAr } : {}),
+        ...(dto.descriptionEn !== undefined ? { descriptionEn: dto.descriptionEn } : {}),
+        ...(dto.weightGrams !== undefined ? { weightGrams: dto.weightGrams } : {}),
+        ...(dto.concentration !== undefined ? { concentration: dto.concentration } : {}),
+        ...(dto.volumeLabel !== undefined ? { volumeLabel: dto.volumeLabel } : {}),
+        ...(dto.notesTopAr !== undefined ? { notesTopAr: dto.notesTopAr } : {}),
+        ...(dto.notesHeartAr !== undefined ? { notesHeartAr: dto.notesHeartAr } : {}),
+        ...(dto.notesBaseAr !== undefined ? { notesBaseAr: dto.notesBaseAr } : {}),
+        ...(dto.notesTopEn !== undefined ? { notesTopEn: dto.notesTopEn } : {}),
+        ...(dto.notesHeartEn !== undefined ? { notesHeartEn: dto.notesHeartEn } : {}),
+        ...(dto.notesBaseEn !== undefined ? { notesBaseEn: dto.notesBaseEn } : {}),
+        ...(dto.tagAr !== undefined ? { tagAr: dto.tagAr } : {}),
+        ...(dto.tagEn !== undefined ? { tagEn: dto.tagEn } : {}),
+        ...(dto.status !== undefined ? { status: dto.status } : {}),
+        ...(dto.seoTitle !== undefined ? { seoTitle: dto.seoTitle } : {}),
+        ...(dto.seoDescription !== undefined ? { seoDescription: dto.seoDescription } : {}),
+        ...(dto.regularPrice ? { regularPrice: new Prisma.Decimal(dto.regularPrice) } : {}),
+        ...(dto.salePrice !== undefined
+          ? { salePrice: dto.salePrice ? new Prisma.Decimal(dto.salePrice) : null }
+          : {}),
+      };
+
+      await tx.product.update({ where: { id }, data });
+
+      const resolvedCategoryIds = await this.resolveCategoryIds(tx, dto.categoryIds, dto.category);
+      if (resolvedCategoryIds) {
+        await tx.productCategoryAssignment.deleteMany({ where: { productId: id } });
+        if (resolvedCategoryIds.length > 0) {
+          await tx.productCategoryAssignment.createMany({
+            data: resolvedCategoryIds.map((categoryId) => ({ productId: id, categoryId })),
+          });
+        }
+      }
+
+      if (dto.imageUrls !== undefined) {
+        await this.syncProductImages(
+          tx,
+          id,
+          dto.imageUrls,
+          dto.nameAr ?? existing.nameAr,
+          dto.nameEn ?? existing.nameEn,
+        );
+      }
+
+      if (dto.initialStock !== undefined) {
+        const inv = await tx.inventory.findUnique({ where: { productId: id } });
+        if (!inv) {
+          const createdInv = await tx.inventory.create({
+            data: { productId: id, onHandQty: dto.initialStock, reservedQty: 0 },
+          });
+          if (dto.initialStock > 0) {
+            await tx.inventoryMovement.create({
+              data: {
+                inventoryId: createdInv.id,
+                type: 'ADMIN_ADJUST',
+                deltaQty: dto.initialStock,
+                balanceAfter: dto.initialStock,
+                reason: 'Stock updated from product edit',
+              },
+            });
+          }
+        } else {
+          const delta = dto.initialStock - inv.onHandQty;
+          await tx.inventory.update({
+            where: { id: inv.id },
+            data: { onHandQty: dto.initialStock },
+          });
+          if (delta !== 0) {
+            await tx.inventoryMovement.create({
+              data: {
+                inventoryId: inv.id,
+                type: 'ADMIN_ADJUST',
+                deltaQty: delta,
+                balanceAfter: dto.initialStock - inv.reservedQty,
+                reason: 'Stock updated from product edit',
+              },
+            });
+          }
+        }
+      }
+
+      return tx.product.findUniqueOrThrow({
+        where: { id },
+        include: {
+          images: { include: { mediaAsset: true }, orderBy: { sortOrder: 'asc' } },
+          categories: { include: { category: { select: { id: true, slug: true, nameAr: true, nameEn: true } } } },
+          inventory: { select: { onHandQty: true, reservedQty: true } },
+        },
+      });
+    });
+
+    return { success: true, data: mapProductResponse(updated) };
   }
 
   @Delete(':id')

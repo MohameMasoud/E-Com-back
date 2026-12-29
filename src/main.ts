@@ -2,15 +2,18 @@ import 'reflect-metadata';
 import { ValidationPipe } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { NestFactory } from '@nestjs/core';
+import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import type { Response } from 'express';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
+import * as path from 'path';
 import { AppModule } from './app.module';
 import { GlobalHttpExceptionFilter } from './common/filters/http-exception.filter';
 import type { AppEnv } from './config/env.validation';
 
 async function bootstrap(): Promise<void> {
-  const app = await NestFactory.create(AppModule, {
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     rawBody: true, // Required in Phase 4 for payment webhook signature verification
   });
 
@@ -35,6 +38,14 @@ async function bootstrap(): Promise<void> {
 
   app.use(helmet());
   app.use(cookieParser());
+  app.useStaticAssets(path.resolve(process.cwd(), 'uploads'), {
+    prefix: '/uploads/',
+    dotfiles: 'deny',
+    setHeaders: (res: Response) => {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    },
+  });
   app.setGlobalPrefix('api/v1');
   app.enableCors({
     origin: allowedOrigins,
@@ -64,8 +75,10 @@ async function bootstrap(): Promise<void> {
     SwaggerModule.setup('api/docs', app, document);
   }
 
-  const httpAdapter = app.getHttpAdapter();
-  httpAdapter.get('/', (_req: unknown, res: { json: (body: unknown) => void }) => {
+  const expressApp = app.getHttpAdapter().getInstance() as {
+    get: (path: string, handler: (_req: unknown, res: Response) => void) => void;
+  };
+  expressApp.get('/', (_req: unknown, res: Response) => {
     res.json({
       success: true,
       service: 'Saudi Single-Store E-Commerce API',

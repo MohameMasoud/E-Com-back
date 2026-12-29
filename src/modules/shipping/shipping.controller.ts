@@ -17,6 +17,7 @@ import { PrismaService } from '../../database/prisma.service';
 import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequirePermissions } from '../../common/auth/permissions.decorator';
+import { ShippingConfigService } from './shipping-config.service';
 import { ShippingService } from './shipping.service';
 
 const DECIMAL_MONEY = /^\d+(\.\d{1,2})?$/;
@@ -46,6 +47,8 @@ class UpsertShippingRateDto {
 class CreateShipmentDto {
   @ApiProperty() @IsUUID() orderId!: string;
   @ApiPropertyOptional() @IsOptional() @IsUUID() methodId?: string;
+  @ApiPropertyOptional({ example: 'aramex' }) @IsOptional() @IsString() carrierKey?: string;
+  @ApiPropertyOptional({ example: 'aramex' }) @IsOptional() @IsString() providerKey?: string;
   @ApiProperty({ example: 'SMSA' }) @IsString() carrierName!: string;
   @ApiPropertyOptional() @IsOptional() @IsString() trackingNumber?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() deliveryNotes?: string;
@@ -63,7 +66,15 @@ export class ShippingController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly shippingService: ShippingService,
+    private readonly shippingConfigService: ShippingConfigService,
   ) {}
+
+  @Get('config')
+  @ApiOperation({ summary: 'Get active shipping mode, manual settings, and enabled carriers for storefront' })
+  async getPublicConfig() {
+    const data = await this.shippingConfigService.getPublicConfig();
+    return { success: true, data };
+  }
 
   @Get('rates')
   @ApiOperation({ summary: 'Calculate available shipping rates for country/city/subtotal' })

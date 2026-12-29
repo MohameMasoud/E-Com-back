@@ -2,19 +2,27 @@ import { Module, OnModuleInit } from '@nestjs/common';
 import { InventoryModule } from '../inventory/inventory.module';
 import { MoyasarAdapter } from './adapters/moyasar/moyasar.adapter';
 import { MoyasarClient } from './adapters/moyasar/moyasar.client';
+import { AdminPaymentsController } from './admin-payments.controller';
+import { PaymentGatewaysService } from './payment-gateways.service';
 import { PaymentsController } from './payments.controller';
 import { PaymentsService } from './payments.service';
 import { PaymentProviderRegistry } from './registry/payment-provider.registry';
 
 /**
  * Fully isolated Payments Module.
- * Registers MoyasarAdapter internally; exports only PaymentsService to other modules.
+ * Registers MoyasarAdapter internally; exports PaymentsService & PaymentGatewaysService to other modules.
  */
 @Module({
   imports: [InventoryModule],
-  controllers: [PaymentsController],
-  providers: [PaymentsService, PaymentProviderRegistry, MoyasarClient, MoyasarAdapter],
-  exports: [PaymentsService],
+  controllers: [PaymentsController, AdminPaymentsController],
+  providers: [
+    PaymentsService,
+    PaymentGatewaysService,
+    PaymentProviderRegistry,
+    MoyasarClient,
+    MoyasarAdapter,
+  ],
+  exports: [PaymentsService, PaymentGatewaysService],
 })
 export class PaymentsModule implements OnModuleInit {
   constructor(
