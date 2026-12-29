@@ -88,6 +88,10 @@ export const envSchema = z.object({
   REDBOX_API_KEY: z.string().optional().default(''),
   REDBOX_ORG_ID: z.string().optional().default(''),
   REDBOX_BASE_URL: z.string().optional().default(''),
+  VAULT_MASTER_KEY: z.string().optional().default(''),
+  VAULT_KEY_ID: z.string().optional().default(''),
+  VAULT_RSA_PRIVATE_KEY_PEM: z.string().optional().default(''),
+  VAULT_RSA_PUBLIC_KEY_PEM: z.string().optional().default(''),
 });
 
 export type AppEnv = z.infer<typeof envSchema>;

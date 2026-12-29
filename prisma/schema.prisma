@@ -62,6 +62,7 @@ enum OrderStatus {
 
 enum PaymentStatus {
   PENDING
+  AWAITING_REVIEW
   PROCESSING
   PAID
   FAILED

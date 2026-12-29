@@ -1,6 +1,6 @@
-import { Body, Controller, Get, NotFoundException, Param, ParseUUIDPipe, Post, Req, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, NotFoundException, Param, ParseUUIDPipe, Patch, Post, Req, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
-import { IsBoolean, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsOptional, IsString, MinLength } from 'class-validator';
 import { PrismaService } from '../../database/prisma.service';
 import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
@@ -16,6 +16,12 @@ class CreateAddressDto {
   @ApiProperty() @IsString() street!: string;
   @ApiPropertyOptional() @IsOptional() @IsString() postalCode?: string;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() isDefault?: boolean;
+}
+
+class UpdateCustomerProfileDto {
+  @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) firstName?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) lastName?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() phone?: string | null;
 }
 
 @ApiTags('Customers')
@@ -44,6 +50,51 @@ export class CustomersController {
     });
     if (!customer) throw new NotFoundException('Customer not found');
     return { success: true, data: customer };
+  }
+
+  @Patch('me')
+  @RequireActor('CUSTOMER')
+  @ApiOperation({ summary: 'Update authenticated customer profile (safe fields only)' })
+  async updateMe(@Req() req: AuthenticatedRequest, @Body() dto: UpdateCustomerProfileDto) {
+    const updated = await this.prisma.customer.update({
+      where: { id: req.user!.sub },
+      data: {
+        ...(dto.firstName !== undefined ? { firstName: dto.firstName.trim() } : {}),
+        ...(dto.lastName !== undefined ? { lastName: dto.lastName.trim() } : {}),
+        ...(dto.phone !== undefined ? { phone: dto.phone ? dto.phone.trim() : null } : {}),
+      },
+      select: {
+        id: true,
+        email: true,
+        phone: true,
+        firstName: true,
+        lastName: true,
+        status: true,
+        createdAt: true,
+        updatedAt: true,
+        addresses: true,
+      },
+    });
+    return { success: true, data: updated };
+  }
+
+  @Get('me/orders')
+  @RequireActor('CUSTOMER')
+  @ApiOperation({ summary: 'List orders owned strictly by the authenticated customer' })
+  async myOrders(@Req() req: AuthenticatedRequest) {
+    const orders = await this.prisma.order.findMany({
+      where: { customerId: req.user!.sub },
+      include: {
+        items: true,
+        shipments: { include: { trackingEvents: { orderBy: { occurredAt: 'desc' } } } },
+        statusHistory: { orderBy: { createdAt: 'desc' } },
+      },
+      orderBy: { placedAt: 'desc' },
+    });
+    return {
+      success: true,
+      data: orders.map((order) => ({ ...order, timeline: order.statusHistory })),
+    };
   }
 
   @Post('me/addresses')

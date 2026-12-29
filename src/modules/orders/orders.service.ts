@@ -34,6 +34,7 @@ export interface CreateDirectOrderInput {
   carrierKey?: string;
   promoCode?: string;
   customerNote?: string;
+  bankTransferReceipt?: string;
   items: Array<{ sku: string; qty: number }>;
   customerId?: string | null;
 }
@@ -194,7 +195,11 @@ export class OrdersService {
     const orderNumber = `ORD-${new Date().toISOString().slice(0, 10).replaceAll('-', '')}-${randomBytes(3).toString('hex').toUpperCase()}`;
     const reservationExpiresAt = new Date(Date.now() + RESERVATION_TTL_MINUTES * 60 * 1000);
 
-    const shippingAddressSnap = {
+    const normalizedPaymentMethod = input.paymentMethodKey.trim().toLowerCase();
+    const cleanedReceipt = input.bankTransferReceipt?.trim() || null;
+    const isAwaitingBankReview = normalizedPaymentMethod === 'bank_transfer' && Boolean(cleanedReceipt);
+
+    const shippingAddressSnap: Record<string, string | null> = {
       recipient: input.customerName.trim(),
       customerName: input.customerName.trim(),
       email: input.customerEmail.trim().toLowerCase(),
@@ -202,12 +207,13 @@ export class OrdersService {
       city: input.city.trim(),
       street: input.address.trim(),
       address: input.address.trim(),
-      paymentMethodKey: input.paymentMethodKey.trim().toLowerCase(),
+      paymentMethodKey: normalizedPaymentMethod,
       paymentFee: paymentFee.toFixed(2),
       shippingMode: input.shippingMode,
       carrierKey: input.carrierKey?.trim().toLowerCase() ?? null,
       carrierName: resolvedCarrierName,
       promoCode: appliedCoupon?.code ?? null,
+      ...(cleanedReceipt ? { bankTransferReceipt: cleanedReceipt } : {}),
     };
 
     return this.prisma.$transaction(async (tx) => {
@@ -220,7 +226,7 @@ export class OrdersService {
           countryCode: 'SA',
           currencyCode: 'SAR',
           orderStatus: 'PENDING',
-          paymentStatus: 'PENDING',
+          paymentStatus: isAwaitingBankReview ? 'AWAITING_REVIEW' : 'PENDING',
           shippingStatus: 'NOT_SHIPPED',
           subtotal,
           discountTotal,
@@ -234,13 +240,26 @@ export class OrdersService {
             create: lineItems.map(({ trackInventory: _omit, ...item }) => item),
           },
           statusHistory: {
-            create: {
-              domain: 'ORDER',
-              fromStatus: 'NONE',
-              toStatus: 'PENDING',
-              note: 'تم إنشاء الطلب بنجاح',
-              actorId: input.customerId ?? null,
-            },
+            create: [
+              {
+                domain: 'ORDER',
+                fromStatus: 'NONE',
+                toStatus: 'PENDING',
+                note: 'تم إنشاء الطلب بنجاح',
+                actorId: input.customerId ?? null,
+              },
+              ...(isAwaitingBankReview
+                ? [
+                    {
+                      domain: 'PAYMENT' as const,
+                      fromStatus: 'PENDING',
+                      toStatus: 'AWAITING_REVIEW',
+                      note: 'تم رفع إيصال التحويل البنكي وهو بانتظار المراجعة',
+                      actorId: input.customerId ?? null,
+                    },
+                  ]
+                : []),
+            ],
           },
         },
         include: {
@@ -280,6 +299,7 @@ export class OrdersService {
 
       return {
         ...order,
+        bankTransferReceipt: cleanedReceipt,
         timeline: order.statusHistory,
       };
     });
@@ -443,6 +463,106 @@ export class OrdersService {
     });
   }
 
+  async reviewBankTransfer(
+    orderId: string,
+    decision: 'APPROVED' | 'REJECTED',
+    actorId: string,
+    note?: string,
+  ) {
+    const trimmedNote = note?.trim() || null;
+
+    return this.prisma.$transaction(async (tx) => {
+      const order = await tx.order.findUnique({
+        where: { id: orderId },
+        include: { items: true },
+      });
+      if (!order) {
+        throw new NotFoundException('Order not found');
+      }
+
+      const addressSnap =
+        order.shippingAddressSnap && typeof order.shippingAddressSnap === 'object'
+          ? { ...(order.shippingAddressSnap as Record<string, unknown>) }
+          : {};
+
+      const isBankTransfer =
+        String(addressSnap.paymentMethodKey ?? '').toLowerCase() === 'bank_transfer';
+      if (order.paymentStatus !== 'AWAITING_REVIEW' && !(isBankTransfer && order.paymentStatus === 'PENDING')) {
+        throw new ConflictException(
+          `Order payment status ${order.paymentStatus} is not eligible for bank transfer review`,
+        );
+      }
+
+      const previousPaymentStatus = order.paymentStatus;
+      const previousOrderStatus = order.orderStatus;
+      const nextPaymentStatus = decision === 'APPROVED' ? 'PAID' : 'FAILED';
+      const shouldConfirmOrder = decision === 'APPROVED' && order.orderStatus === 'PENDING';
+      const nextOrderStatus = shouldConfirmOrder ? 'CONFIRMED' : order.orderStatus;
+
+      const updatedSnap: Record<string, unknown> = {
+        ...addressSnap,
+        bankTransferReview: {
+          decision,
+          note: trimmedNote,
+          reviewedBy: actorId,
+          reviewedAt: new Date().toISOString(),
+        },
+      };
+
+      const updated = await tx.order.update({
+        where: { id: orderId },
+        data: {
+          paymentStatus: nextPaymentStatus,
+          orderStatus: nextOrderStatus,
+          shippingAddressSnap: updatedSnap as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId,
+          domain: 'PAYMENT',
+          fromStatus: previousPaymentStatus,
+          toStatus: nextPaymentStatus,
+          note:
+            trimmedNote ??
+            (decision === 'APPROVED'
+              ? 'تم اعتماد إيصال التحويل البنكي وتأكيد الدفع'
+              : 'تم رفض إيصال التحويل البنكي'),
+          actorId,
+        },
+      });
+
+      if (shouldConfirmOrder) {
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId,
+            domain: 'ORDER',
+            fromStatus: previousOrderStatus,
+            toStatus: 'CONFIRMED',
+            note: trimmedNote ?? 'تم تأكيد الطلب تلقائياً بعد اعتماد التحويل البنكي',
+            actorId,
+          },
+        });
+      }
+
+      const statusHistory = await tx.orderStatusHistory.findMany({
+        where: { orderId },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      return {
+        ...updated,
+        bankTransferReceipt:
+          typeof updatedSnap.bankTransferReceipt === 'string'
+            ? updatedSnap.bankTransferReceipt
+            : null,
+        statusHistory,
+        timeline: statusHistory,
+      };
+    });
+  }
+
   async trackOrderByNumber(orderNumberRaw: string) {
     const orderNumber = orderNumberRaw.trim().toUpperCase();
     const order = await this.prisma.order.findFirst({
@@ -495,6 +615,10 @@ export class OrdersService {
         latestShipment?.carrierName ??
         (typeof addressSnap.carrierName === 'string' ? addressSnap.carrierName : null),
       trackingNumber: latestShipment?.trackingNumber ?? null,
+      bankTransferReceipt:
+        typeof addressSnap.bankTransferReceipt === 'string'
+          ? addressSnap.bankTransferReceipt
+          : null,
       items: order.items.map((item) => ({
         sku: item.sku,
         productNameAr: item.productNameAr,

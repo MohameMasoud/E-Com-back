@@ -1,9 +1,10 @@
-import { Body, Controller, Get, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
+  IsDefined,
   IsIn,
   IsInt,
   IsNumber,
@@ -15,6 +16,7 @@ import {
 import { JwtAuthGuard } from '../../common/auth/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequirePermissions } from '../../common/auth/permissions.decorator';
+import type { EncryptedEnvelopeInput } from '../security/crypto-vault.service';
 import { ShippingConfigService } from './shipping-config.service';
 
 class ManualShippingConfigDto {
@@ -61,6 +63,19 @@ class UpdateShippingConfigDto {
   carriers?: CarrierConfigUpdateItemDto[];
 }
 
+class SaveCarrierCredentialsDto {
+  @ApiProperty({
+    description: 'RSA-OAEP-256 or hybrid RSA-OAEP-256 + AES-256-GCM encrypted carrier credentials envelope',
+  })
+  @IsDefined()
+  encryptedEnvelope!: EncryptedEnvelopeInput | string;
+
+  @ApiPropertyOptional({ enum: ['test', 'live'] })
+  @IsOptional()
+  @IsIn(['test', 'live'])
+  mode?: 'test' | 'live';
+}
+
 @ApiTags('Admin Shipping')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, PermissionsGuard)
@@ -70,7 +85,7 @@ export class AdminShippingController {
 
   @Get('config')
   @RequirePermissions('shipping.manage')
-  @ApiOperation({ summary: 'Get shipping mode, manual settings, and all carriers with .env status (Admin)' })
+  @ApiOperation({ summary: 'Get shipping mode, manual settings, and all carriers with vault/validation status (Admin)' })
   async getConfig() {
     const data = await this.shippingConfigService.getAdminConfig();
     return { success: true, data };
@@ -81,6 +96,33 @@ export class AdminShippingController {
   @ApiOperation({ summary: 'Update shipping mode, manual settings, and carrier configurations (Admin)' })
   async updateConfig(@Body() dto: UpdateShippingConfigDto) {
     const data = await this.shippingConfigService.updateConfig(dto);
+    return { success: true, data };
+  }
+
+  @Put('carriers/:key/credentials')
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({
+    summary: 'Store encrypted shipping carrier credentials in AES-256-GCM vault (never returns plaintext)',
+  })
+  async saveCarrierCredentials(
+    @Param('key') key: string,
+    @Body() dto: SaveCarrierCredentialsDto,
+  ) {
+    const data = await this.shippingConfigService.saveCarrierCredentials(
+      key,
+      dto.encryptedEnvelope,
+      dto.mode,
+    );
+    return { success: true, data };
+  }
+
+  @Post('carriers/:key/validate')
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({
+    summary: 'Validate stored shipping carrier credentials and mode match',
+  })
+  async validateCarrierCredentials(@Param('key') key: string) {
+    const data = await this.shippingConfigService.validateCarrierCredentials(key);
     return { success: true, data };
   }
 }

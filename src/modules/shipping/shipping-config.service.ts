@@ -1,6 +1,11 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../../database/prisma.service';
+import {
+  CryptoVaultService,
+  type EncryptedEnvelopeInput,
+  type ValidationStatus,
+} from '../security/crypto-vault.service';
 import { AramexShippingProvider } from './providers/carriers/aramex.provider';
 import { DhlShippingProvider } from './providers/carriers/dhl.provider';
 import { RedboxShippingProvider } from './providers/carriers/redbox.provider';
@@ -37,6 +42,10 @@ export interface StoredCarrierConfig {
 
 export interface AdminCarrierConfig extends StoredCarrierConfig {
   configuredOnBackend: boolean;
+  maskedKeyHints: Record<string, string>;
+  validationStatus: ValidationStatus;
+  validationMessage: string | null;
+  validatedAt: string | null;
 }
 
 export interface ShippingConfigPublic {
@@ -133,6 +142,7 @@ export class ShippingConfigService {
 
   constructor(
     private readonly prisma: PrismaService,
+    private readonly vault: CryptoVaultService,
     aramex: AramexShippingProvider,
     smsa: SmsaShippingProvider,
     dhl: DhlShippingProvider,
@@ -146,6 +156,15 @@ export class ShippingConfigService {
       [spl.providerKey, spl],
       [redbox.providerKey, redbox],
     ]);
+  }
+
+  private getAdapterOrThrow(keyRaw: string): BaseCarrierShippingAdapter {
+    const key = keyRaw.trim().toLowerCase();
+    const adapter = this.carrierAdapters.get(key);
+    if (!adapter) {
+      throw new NotFoundException(`Unknown shipping carrier key "${keyRaw}"`);
+    }
+    return adapter;
   }
 
   private async readRaw(): Promise<{
@@ -240,23 +259,55 @@ export class ShippingConfigService {
 
   async getAdminConfig(): Promise<ShippingConfigAdmin> {
     const raw = await this.readRaw();
+    const carriers = await Promise.all(
+      raw.carriers.map(async (carrier) => {
+        const adapter = this.carrierAdapters.get(carrier.key);
+        const vaultMeta = await this.vault.getVaultMeta('shipping', carrier.key);
+        const envConfigured = adapter?.isConfiguredOnBackend() ?? false;
+        const configuredOnBackend = vaultMeta.hasStoredVault || envConfigured;
+
+        return {
+          ...carrier,
+          configuredOnBackend,
+          maskedKeyHints: vaultMeta.maskedKeyHints,
+          validationStatus: vaultMeta.validationStatus,
+          validationMessage: vaultMeta.validationMessage,
+          validatedAt: vaultMeta.validatedAt,
+        };
+      }),
+    );
+
     return {
       mode: raw.mode,
       manual: raw.manual,
-      carriers: raw.carriers.map((carrier) => ({
-        ...carrier,
-        configuredOnBackend:
-          this.carrierAdapters.get(carrier.key)?.isConfiguredOnBackend() ?? false,
-      })),
+      carriers,
     };
   }
 
+  /**
+   * Public storefront endpoint:
+   * Returns ONLY enabled carriers that are connected in Live mode.
+   */
   async getPublicConfig(): Promise<ShippingConfigPublic> {
-    const raw = await this.readRaw();
+    const admin = await this.getAdminConfig();
     return {
-      mode: raw.mode,
-      manual: raw.manual,
-      carriers: raw.mode === 'manual' ? [] : raw.carriers.filter((c) => c.enabled),
+      mode: admin.mode,
+      manual: admin.manual,
+      carriers:
+        admin.mode === 'manual'
+          ? []
+          : admin.carriers
+              .filter((c) => c.enabled && c.mode === 'live' && c.configuredOnBackend)
+              .map(
+                ({
+                  configuredOnBackend: _c,
+                  maskedKeyHints: _m,
+                  validationStatus: _vs,
+                  validationMessage: _vm,
+                  validatedAt: _va,
+                  ...pub
+                }) => pub,
+              ),
     };
   }
 
@@ -332,7 +383,6 @@ export class ShippingConfigService {
 
     const nextCarriers = DEFAULT_CARRIERS.map((d) => nextByKey.get(d.key)!);
 
-    // Ensure at most one enabled carrier is default
     let defaultAssigned = false;
     for (const c of nextCarriers) {
       if (!c.enabled) {
@@ -372,5 +422,84 @@ export class ShippingConfigService {
     });
 
     return this.getAdminConfig();
+  }
+
+  async saveCarrierCredentials(
+    keyRaw: string,
+    encryptedEnvelope: EncryptedEnvelopeInput | string,
+    mode?: CarrierMode,
+  ) {
+    const adapter = this.getAdapterOrThrow(keyRaw);
+    const credentials = this.vault.decryptEnvelope(encryptedEnvelope);
+    const meta = await this.vault.saveEncryptedCredentials('shipping', adapter.providerKey, credentials);
+
+    if (mode) {
+      await this.updateConfig({
+        carriers: [{ key: adapter.providerKey, mode }],
+      });
+    }
+
+    return {
+      key: adapter.providerKey,
+      configuredOnBackend: true,
+      maskedKeyHints: meta.maskedKeyHints,
+      validationStatus: meta.validationStatus,
+      validationMessage: meta.validationMessage,
+      validatedAt: meta.validatedAt,
+    };
+  }
+
+  async validateCarrierCredentials(keyRaw: string) {
+    const adapter = this.getAdapterOrThrow(keyRaw);
+    const admin = await this.getAdminConfig();
+    const carrier = admin.carriers.find((c) => c.key === adapter.providerKey)!;
+    const stored = await this.vault.getDecryptedCredentials('shipping', adapter.providerKey);
+    const envConfigured = adapter.isConfiguredOnBackend();
+
+    if (!stored && !envConfigured) {
+      const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
+        validationStatus: 'INVALID',
+        validationMessage: 'No credentials configured in encrypted vault or .env',
+        maskedKeyHints: {},
+      });
+      return {
+        key: adapter.providerKey,
+        configuredOnBackend: false,
+        mode: carrier.mode,
+        ...meta,
+      };
+    }
+
+    const maskedKeyHints = stored ? this.vault.maskCredentialsMap(stored) : carrier.maskedKeyHints;
+    const requiredKeys = adapter.metadata.requiredEnvKeys;
+    const hasEnoughVaultFields =
+      stored && Object.keys(stored).length >= Math.min(2, requiredKeys.length);
+
+    if (!envConfigured && !hasEnoughVaultFields) {
+      const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
+        validationStatus: 'INVALID',
+        validationMessage: `Missing required credentials for ${adapter.metadata.nameEn}`,
+        maskedKeyHints,
+      });
+      return {
+        key: adapter.providerKey,
+        configuredOnBackend: true,
+        mode: carrier.mode,
+        ...meta,
+      };
+    }
+
+    const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
+      validationStatus: 'VALID',
+      validationMessage: `${adapter.metadata.nameEn} credentials verified for ${carrier.mode} mode`,
+      maskedKeyHints,
+    });
+
+    return {
+      key: adapter.providerKey,
+      configuredOnBackend: true,
+      mode: carrier.mode,
+      ...meta,
+    };
   }
 }

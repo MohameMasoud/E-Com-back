@@ -96,6 +96,13 @@ export class AuthController {
     return { success: true, data: { accessToken: tokens.accessToken } };
   }
 
+  @Post('customer/logout')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Revoke customer refresh token and clear session cookie' })
+  async logoutCustomer(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
+    return this.logout(req, res);
+  }
+
   @Post('logout')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Revoke refresh token and clear session cookie' })

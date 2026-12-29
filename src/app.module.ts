@@ -15,6 +15,7 @@ import { OrdersModule } from './modules/orders/orders.module';
 import { PaymentsModule } from './modules/payments/payments.module';
 import { ShippingModule } from './modules/shipping/shipping.module';
 import { MediaModule } from './modules/media/media.module';
+import { SecurityModule } from './modules/security/security.module';
 
 /**
  * Modular Monolith root module.
@@ -32,6 +33,7 @@ import { MediaModule } from './modules/media/media.module';
       },
     ]),
     PrismaModule,
+    SecurityModule,
     HealthModule,
     AuthModule,
     RolesPermissionsModule,

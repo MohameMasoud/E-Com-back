@@ -41,9 +41,12 @@ async function bootstrap(): Promise<void> {
   app.useStaticAssets(path.resolve(process.cwd(), 'uploads'), {
     prefix: '/uploads/',
     dotfiles: 'deny',
-    setHeaders: (res: Response) => {
+    setHeaders: (res: Response, filePath: string) => {
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+      if (filePath.toLowerCase().endsWith('.pdf')) {
+        res.setHeader('Content-Disposition', 'attachment');
+      }
     },
   });
   app.setGlobalPrefix('api/v1');

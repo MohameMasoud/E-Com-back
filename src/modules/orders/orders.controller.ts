@@ -9,9 +9,21 @@ import {
   Patch,
   Post,
   Req,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
+import { FileInterceptor } from '@nestjs/platform-express';
+import {
+  ApiBearerAuth,
+  ApiBody,
+  ApiConsumes,
+  ApiOperation,
+  ApiProperty,
+  ApiPropertyOptional,
+  ApiTags,
+} from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
 import { Type } from 'class-transformer';
 import {
   IsArray,
@@ -22,16 +34,83 @@ import {
   IsObject,
   IsOptional,
   IsString,
+  MaxLength,
   Min,
   ValidateNested,
 } from 'class-validator';
 import { OrderStatus } from '@prisma/client';
+import { randomUUID } from 'crypto';
+import { mkdir, writeFile } from 'fs/promises';
+import { memoryStorage } from 'multer';
+import * as path from 'path';
 import { PrismaService } from '../../database/prisma.service';
 import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-auth.guard';
 import { OptionalJwtAuthGuard } from '../../common/auth/optional-jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequireActor, RequirePermissions } from '../../common/auth/permissions.decorator';
 import { OrdersService } from './orders.service';
+
+const MAX_RECEIPT_BYTES = 5 * 1024 * 1024; // 5 MB
+
+const ALLOWED_RECEIPT_TYPES: Record<string, string> = {
+  'image/jpeg': 'jpg',
+  'image/png': 'png',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+  'application/pdf': 'pdf',
+};
+
+function matchesReceiptMagicBytes(buffer: Buffer, mimeType: string): boolean {
+  if (buffer.length < 5) return false;
+  if (mimeType === 'application/pdf') {
+    return buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+  }
+  if (buffer.length < 12) return false;
+  if (mimeType === 'image/jpeg') {
+    return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  }
+  if (mimeType === 'image/png') {
+    return (
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47
+    );
+  }
+  if (mimeType === 'image/gif') {
+    const header = buffer.subarray(0, 6).toString('ascii');
+    return header === 'GIF87a' || header === 'GIF89a';
+  }
+  if (mimeType === 'image/webp') {
+    return (
+      buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+      buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    );
+  }
+  return false;
+}
+
+function isSafeReceiptUrl(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.includes('..')) return false;
+  if (trimmed.startsWith('/uploads/receipts/')) {
+    return /^\/uploads\/receipts\/[a-zA-Z0-9._-]+$/.test(trimmed);
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+function extractReceiptUrl(snap: unknown): string | null {
+  if (snap && typeof snap === 'object') {
+    const val = (snap as Record<string, unknown>).bankTransferReceipt;
+    return typeof val === 'string' ? val : null;
+  }
+  return null;
+}
 
 class OrderLineItemInputDto {
   @ApiProperty({ example: 'OUD-001' }) @IsString() sku!: string;
@@ -65,6 +144,12 @@ class CreateOrderDto {
   @IsObject()
   shippingAddress?: Record<string, string>;
 
+  @ApiPropertyOptional({ example: '/uploads/receipts/example.pdf' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  bankTransferReceipt?: string;
+
   @ApiPropertyOptional() @IsOptional() @IsString() customerNote?: string;
 }
 
@@ -73,13 +158,80 @@ class UpdateOrderStatusDto {
   @ApiPropertyOptional() @IsOptional() @IsString() note?: string;
 }
 
+class ReviewBankTransferDto {
+  @ApiProperty({ enum: ['APPROVED', 'REJECTED'] })
+  @IsIn(['APPROVED', 'REJECTED'])
+  decision!: 'APPROVED' | 'REJECTED';
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  note?: string;
+}
+
 @ApiTags('Orders')
 @Controller('orders')
 export class OrdersController {
+  private readonly receiptsDir = path.resolve(process.cwd(), 'uploads', 'receipts');
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly ordersService: OrdersService,
   ) {}
+
+  @Post('bank-transfer-receipt')
+  @UseGuards(OptionalJwtAuthGuard)
+  @Throttle({ default: { limit: 15, ttl: 60_000 } })
+  @ApiConsumes('multipart/form-data')
+  @ApiBody({
+    schema: {
+      type: 'object',
+      required: ['file'],
+      properties: {
+        file: { type: 'string', format: 'binary' },
+      },
+    },
+  })
+  @ApiOperation({ summary: 'Upload bank transfer receipt (JPEG/PNG/WebP/GIF/PDF, max 5MB)' })
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: memoryStorage(),
+      limits: { fileSize: MAX_RECEIPT_BYTES },
+    }),
+  )
+  async uploadBankTransferReceipt(@UploadedFile() file?: Express.Multer.File) {
+    if (!file || !file.buffer) {
+      throw new BadRequestException('Receipt file is required under field "file"');
+    }
+
+    const ext = ALLOWED_RECEIPT_TYPES[file.mimetype];
+    if (!ext || !matchesReceiptMagicBytes(file.buffer, file.mimetype)) {
+      throw new BadRequestException(
+        'Only valid JPEG, PNG, WebP, GIF, or PDF receipt files are allowed',
+      );
+    }
+
+    await mkdir(this.receiptsDir, { recursive: true });
+
+    const filename = `${randomUUID()}.${ext}`;
+    const targetPath = path.resolve(this.receiptsDir, filename);
+    if (!targetPath.startsWith(this.receiptsDir + path.sep)) {
+      throw new BadRequestException('Invalid upload destination');
+    }
+
+    await writeFile(targetPath, file.buffer);
+    const publicUrl = `/uploads/receipts/${filename}`;
+
+    return {
+      success: true,
+      data: {
+        publicUrl,
+        mimeType: file.mimetype,
+        sizeBytes: file.size,
+      },
+    };
+  }
 
   @Post()
   @UseGuards(OptionalJwtAuthGuard)
@@ -100,6 +252,10 @@ export class OrdersController {
         );
       }
 
+      if (dto.bankTransferReceipt && !isSafeReceiptUrl(dto.bankTransferReceipt)) {
+        throw new BadRequestException('Invalid bankTransferReceipt URL');
+      }
+
       const data = await this.ordersService.createDirectOrder({
         customerName: dto.customerName,
         customerEmail: dto.customerEmail,
@@ -111,6 +267,7 @@ export class OrdersController {
         carrierKey: dto.carrierKey,
         promoCode: dto.promoCode,
         customerNote: dto.customerNote,
+        bankTransferReceipt: dto.bankTransferReceipt,
         items: dto.items,
         customerId: req.user?.actorType === 'CUSTOMER' ? req.user.sub : null,
       });
@@ -177,7 +334,11 @@ export class OrdersController {
     });
     return {
       success: true,
-      data: data.map((order) => ({ ...order, timeline: order.statusHistory })),
+      data: data.map((order) => ({
+        ...order,
+        bankTransferReceipt: extractReceiptUrl(order.shippingAddressSnap),
+        timeline: order.statusHistory,
+      })),
     };
   }
 
@@ -199,7 +360,14 @@ export class OrdersController {
     if (!order || (!isAdmin && order.customerId !== req.user!.sub)) {
       throw new NotFoundException('Order not found');
     }
-    return { success: true, data: { ...order, timeline: order.statusHistory } };
+    return {
+      success: true,
+      data: {
+        ...order,
+        bankTransferReceipt: extractReceiptUrl(order.shippingAddressSnap),
+        timeline: order.statusHistory,
+      },
+    };
   }
 
   @Patch(':id/status')
@@ -215,6 +383,25 @@ export class OrdersController {
     const data = await this.ordersService.transitionOrderStatus(
       id,
       dto.status,
+      req.user!.sub,
+      dto.note,
+    );
+    return { success: true, data };
+  }
+
+  @Post(':id/bank-transfer/review')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('orders.update')
+  @ApiOperation({ summary: 'Approve or reject a bank transfer receipt (Admin)' })
+  async reviewBankTransfer(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Body() dto: ReviewBankTransferDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const data = await this.ordersService.reviewBankTransfer(
+      id,
+      dto.decision,
       req.user!.sub,
       dto.note,
     );

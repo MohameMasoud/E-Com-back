@@ -84,6 +84,51 @@ export class CartService {
     return this.computeCart(customerId);
   }
 
+  async replaceCartBySku(customerId: string, items: Array<{ sku: string; qty: number }>) {
+    const cart = await this.getOrCreateCustomerCart(customerId);
+
+    const qtyBySku = new Map<string, number>();
+    for (const item of items) {
+      const sku = item.sku.trim();
+      if (!sku) continue;
+      if (!Number.isInteger(item.qty) || item.qty < 0) {
+        throw new BadRequestException(`Invalid quantity for SKU "${item.sku}"`);
+      }
+      if (item.qty === 0) continue;
+      qtyBySku.set(sku, (qtyBySku.get(sku) ?? 0) + item.qty);
+    }
+
+    const skus = Array.from(qtyBySku.keys());
+    const products = skus.length
+      ? await this.prisma.product.findMany({
+          where: { sku: { in: skus }, status: 'PUBLISHED' },
+          select: { id: true, sku: true },
+        })
+      : [];
+
+    const productBySku = new Map(products.map((p) => [p.sku, p]));
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.cartItem.deleteMany({ where: { cartId: cart.id } });
+      for (const [sku, quantity] of qtyBySku.entries()) {
+        const product = productBySku.get(sku);
+        if (!product) {
+          throw new NotFoundException(`Product SKU "${sku}" not found or unavailable`);
+        }
+        await tx.cartItem.create({
+          data: {
+            cartId: cart.id,
+            productId: product.id,
+            variantId: null,
+            quantity,
+          },
+        });
+      }
+    });
+
+    return this.computeCart(customerId);
+  }
+
   /**
    * Computes all totals strictly on the backend using Prisma.Decimal (never JS floats).
    */

@@ -1,9 +1,10 @@
-import { Body, Controller, Get, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
+  IsDefined,
   IsIn,
   IsNumber,
   IsOptional,
@@ -15,6 +16,7 @@ import {
 import { JwtAuthGuard } from '../../common/auth/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequirePermissions } from '../../common/auth/permissions.decorator';
+import type { EncryptedEnvelopeInput } from '../security/crypto-vault.service';
 import { PaymentGatewaysService } from './payment-gateways.service';
 
 class PaymentGatewayUpdateItemDto {
@@ -63,6 +65,19 @@ class UpdatePaymentGatewaysDto {
   gateways!: PaymentGatewayUpdateItemDto[];
 }
 
+class SaveEncryptedCredentialsDto {
+  @ApiProperty({
+    description: 'RSA-OAEP-256 or hybrid RSA-OAEP-256 + AES-256-GCM encrypted credentials envelope',
+  })
+  @IsDefined()
+  encryptedEnvelope!: EncryptedEnvelopeInput | string;
+
+  @ApiPropertyOptional({ enum: ['test', 'live'] })
+  @IsOptional()
+  @IsIn(['test', 'live'])
+  mode?: 'test' | 'live';
+}
+
 @ApiTags('Admin Payments')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, PermissionsGuard)
@@ -72,7 +87,7 @@ export class AdminPaymentsController {
 
   @Get('gateways')
   @RequirePermissions('payments.read')
-  @ApiOperation({ summary: 'List all payment gateways and backend env configuration status (Admin)' })
+  @ApiOperation({ summary: 'List all payment gateways and backend vault/validation status (Admin)' })
   async listGateways() {
     const data = await this.paymentGatewaysService.listAdmin();
     return { success: true, data };
@@ -83,6 +98,33 @@ export class AdminPaymentsController {
   @ApiOperation({ summary: 'Save payment gateway enablement, default, mode, and fees (Admin)' })
   async updateGateways(@Body() dto: UpdatePaymentGatewaysDto) {
     const data = await this.paymentGatewaysService.updateGateways(dto.gateways);
+    return { success: true, data };
+  }
+
+  @Put('gateways/:key/credentials')
+  @RequirePermissions('payments.configure')
+  @ApiOperation({
+    summary: 'Store encrypted payment gateway credentials in AES-256-GCM vault (never returns plaintext)',
+  })
+  async saveCredentials(
+    @Param('key') key: string,
+    @Body() dto: SaveEncryptedCredentialsDto,
+  ) {
+    const data = await this.paymentGatewaysService.saveGatewayCredentials(
+      key,
+      dto.encryptedEnvelope,
+      dto.mode,
+    );
+    return { success: true, data };
+  }
+
+  @Post('gateways/:key/validate')
+  @RequirePermissions('payments.configure')
+  @ApiOperation({
+    summary: 'Validate stored payment gateway credentials and test/live mode match against provider',
+  })
+  async validateCredentials(@Param('key') key: string) {
+    const data = await this.paymentGatewaysService.validateGatewayCredentials(key);
     return { success: true, data };
   }
 }
