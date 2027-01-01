@@ -22,7 +22,10 @@ class CreateAddressDto {
 class UpdateCustomerProfileDto {
   @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) firstName?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) lastName?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(1) fullName?: string;
   @ApiPropertyOptional({ example: '0501234567' }) @IsOptional() @IsString() @IsSaudiPhone() phone?: string | null;
+  @ApiPropertyOptional() @IsOptional() @IsString() city?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() address?: string;
 }
 
 @ApiTags('Customers')
@@ -31,6 +34,27 @@ class UpdateCustomerProfileDto {
 @Controller('customers')
 export class CustomersController {
   constructor(private readonly prisma: PrismaService) {}
+
+  private formatProfile(customer: {
+    id: string;
+    email: string;
+    phone: string | null;
+    firstName: string;
+    lastName: string;
+    status: string;
+    createdAt: Date;
+    updatedAt?: Date;
+    addresses: Array<{ city: string; street: string; isDefault: boolean; createdAt: Date }>;
+  }) {
+    const primary =
+      customer.addresses.find((a) => a.isDefault) ?? customer.addresses[0] ?? null;
+    return {
+      ...customer,
+      fullName: `${customer.firstName} ${customer.lastName}`.trim(),
+      city: primary?.city ?? '',
+      address: primary?.street ?? '',
+    };
+  }
 
   @Get('me')
   @RequireActor('CUSTOMER')
@@ -46,37 +70,99 @@ export class CustomersController {
         lastName: true,
         status: true,
         createdAt: true,
-        addresses: true,
+        addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] },
       },
     });
     if (!customer) throw new NotFoundException('Customer not found');
-    return { success: true, data: customer };
+    return { success: true, data: this.formatProfile(customer) };
   }
 
   @Patch('me')
   @RequireActor('CUSTOMER')
   @ApiOperation({ summary: 'Update authenticated customer profile (safe fields only)' })
   async updateMe(@Req() req: AuthenticatedRequest, @Body() dto: UpdateCustomerProfileDto) {
-    const updated = await this.prisma.customer.update({
-      where: { id: req.user!.sub },
-      data: {
-        ...(dto.firstName !== undefined ? { firstName: dto.firstName.trim() } : {}),
-        ...(dto.lastName !== undefined ? { lastName: dto.lastName.trim() } : {}),
-        ...(dto.phone !== undefined ? { phone: dto.phone ? dto.phone.trim() : null } : {}),
-      },
-      select: {
-        id: true,
-        email: true,
-        phone: true,
-        firstName: true,
-        lastName: true,
-        status: true,
-        createdAt: true,
-        updatedAt: true,
-        addresses: true,
-      },
+    const fullParts = (dto.fullName ?? '').trim().split(/\s+/).filter(Boolean);
+    const nextFirstName =
+      dto.firstName !== undefined
+        ? dto.firstName.trim()
+        : fullParts.length > 0
+          ? fullParts[0]
+          : undefined;
+    const nextLastName =
+      dto.lastName !== undefined
+        ? dto.lastName.trim()
+        : fullParts.length > 0
+          ? fullParts.slice(1).join(' ')
+          : undefined;
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const customer = await tx.customer.update({
+        where: { id: req.user!.sub },
+        data: {
+          ...(nextFirstName !== undefined ? { firstName: nextFirstName } : {}),
+          ...(nextLastName !== undefined ? { lastName: nextLastName } : {}),
+          ...(dto.phone !== undefined ? { phone: dto.phone ? dto.phone.trim() : null } : {}),
+        },
+        select: {
+          id: true,
+          email: true,
+          phone: true,
+          firstName: true,
+          lastName: true,
+          status: true,
+          createdAt: true,
+          updatedAt: true,
+          addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] },
+        },
+      });
+
+      if (dto.city !== undefined || dto.address !== undefined) {
+        const defaultAddr =
+          customer.addresses.find((a) => a.isDefault) ?? customer.addresses[0] ?? null;
+        if (defaultAddr) {
+          await tx.customerAddress.update({
+            where: { id: defaultAddr.id },
+            data: {
+              ...(dto.city !== undefined ? { city: dto.city.trim() || defaultAddr.city } : {}),
+              ...(dto.address !== undefined
+                ? { street: dto.address.trim() || defaultAddr.street }
+                : {}),
+              ...(dto.phone ? { phone: dto.phone.trim() } : {}),
+            },
+          });
+        } else {
+          await tx.customerAddress.create({
+            data: {
+              customerId: customer.id,
+              countryCode: 'SA',
+              recipient: `${customer.firstName} ${customer.lastName}`.trim(),
+              phone: customer.phone ?? '0500000000',
+              city: dto.city?.trim() || 'الرياض',
+              street: dto.address?.trim() || '—',
+              isDefault: true,
+            },
+          });
+        }
+        return tx.customer.findUniqueOrThrow({
+          where: { id: customer.id },
+          select: {
+            id: true,
+            email: true,
+            phone: true,
+            firstName: true,
+            lastName: true,
+            status: true,
+            createdAt: true,
+            updatedAt: true,
+            addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }] },
+          },
+        });
+      }
+
+      return customer;
     });
-    return { success: true, data: updated };
+
+    return { success: true, data: this.formatProfile(updated) };
   }
 
   @Get('me/orders')

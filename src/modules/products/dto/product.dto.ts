@@ -36,7 +36,10 @@ class SafeImageUrlConstraint implements ValidatorConstraintInterface {
     if (typeof value !== 'string') return false;
     const trimmed = value.trim();
     if (!trimmed) return false;
-    if (trimmed.startsWith('/uploads/') && !trimmed.includes('..')) {
+    if (
+      (trimmed.startsWith('/uploads/') || trimmed.startsWith('/src/assets/')) &&
+      !trimmed.includes('..')
+    ) {
       return true;
     }
     try {
@@ -48,7 +51,7 @@ class SafeImageUrlConstraint implements ValidatorConstraintInterface {
   }
 
   defaultMessage(): string {
-    return 'Each imageUrl must be a valid http(s) URL or /uploads/ path';
+    return 'Each imageUrl must be a valid http(s) URL, /uploads/, or /src/assets/ path';
   }
 }
 

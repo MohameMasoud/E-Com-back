@@ -19,6 +19,16 @@ import { RequirePermissions } from '../../common/auth/permissions.decorator';
 import type { EncryptedEnvelopeInput } from '../security/crypto-vault.service';
 import { PaymentGatewaysService } from './payment-gateways.service';
 
+class BankTransferDetailsDto {
+  @ApiPropertyOptional() @IsOptional() @IsString() bankNameAr?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() bankNameEn?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() accountHolder?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() iban?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() accountNumber?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() instructionsAr?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() instructionsEn?: string;
+}
+
 class PaymentGatewayUpdateItemDto {
   @ApiProperty({ example: 'moyasar' })
   @IsString()
@@ -55,6 +65,7 @@ class PaymentGatewayUpdateItemDto {
   @ApiPropertyOptional() @IsOptional() @IsString() nameEn?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() descriptionAr?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() descriptionEn?: string;
+  @ApiPropertyOptional() @IsOptional() @ValidateNested() @Type(() => BankTransferDetailsDto) bankDetails?: BankTransferDetailsDto;
 }
 
 class UpdatePaymentGatewaysDto {

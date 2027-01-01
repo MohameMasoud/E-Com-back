@@ -4,7 +4,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { OrderStatus, Prisma } from '@prisma/client';
+import { OrderStatus, PaymentStatus, Prisma, ShippingStatus } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { InventoryService } from '../inventory/inventory.service';
@@ -13,10 +13,107 @@ import { PaymentGatewaysService } from '../payments/payment-gateways.service';
 import { ShippingConfigService } from '../shipping/shipping-config.service';
 import { CouponsService } from '../coupons/coupons.service';
 
+export const ORDER_LIFECYCLE_STATUSES = [
+  'PENDING',
+  'UNDER_REVIEW',
+  'PAID_CONFIRMED',
+  'CONFIRMED',
+  'PROCESSING',
+  'READY_FOR_SHIPMENT',
+  'SHIPPED',
+  'IN_TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'DELIVERED',
+  'COMPLETED',
+  'RETURNED',
+  'CANCELLED',
+] as const;
+
+export type OrderLifecycleStatus = (typeof ORDER_LIFECYCLE_STATUSES)[number];
+
+interface LifecycleTarget {
+  orderStatus: OrderStatus;
+  paymentStatus?: PaymentStatus;
+  shippingStatus?: ShippingStatus;
+  defaultNoteAr: string;
+}
+
+const LIFECYCLE_STAGE_MAP: Record<OrderLifecycleStatus, LifecycleTarget> = {
+  PENDING: { orderStatus: 'PENDING', defaultNoteAr: 'تم استلام الطلب' },
+  UNDER_REVIEW: { orderStatus: 'PENDING', defaultNoteAr: 'الطلب تحت المراجعة' },
+  PAID_CONFIRMED: {
+    orderStatus: 'CONFIRMED',
+    paymentStatus: 'PAID',
+    defaultNoteAr: 'تم الدفع وتأكيد الطلب',
+  },
+  CONFIRMED: { orderStatus: 'CONFIRMED', defaultNoteAr: 'تم تأكيد الطلب' },
+  PROCESSING: { orderStatus: 'PROCESSING', defaultNoteAr: 'الطلب قيد التجهيز' },
+  READY_FOR_SHIPMENT: {
+    orderStatus: 'PROCESSING',
+    shippingStatus: 'READY_FOR_SHIPMENT',
+    defaultNoteAr: 'الطلب جاهز للشحن',
+  },
+  SHIPPED: {
+    orderStatus: 'PROCESSING',
+    shippingStatus: 'SHIPPED',
+    defaultNoteAr: 'تم تسليم الطلب لشركة الشحن',
+  },
+  IN_TRANSIT: {
+    orderStatus: 'PROCESSING',
+    shippingStatus: 'IN_TRANSIT',
+    defaultNoteAr: 'الشحنة في الطريق للعميل',
+  },
+  OUT_FOR_DELIVERY: {
+    orderStatus: 'PROCESSING',
+    shippingStatus: 'OUT_FOR_DELIVERY',
+    defaultNoteAr: 'الشحنة خرجت مع المندوب',
+  },
+  DELIVERED: {
+    orderStatus: 'COMPLETED',
+    shippingStatus: 'DELIVERED',
+    defaultNoteAr: 'تم التسليم للعميل',
+  },
+  COMPLETED: {
+    orderStatus: 'COMPLETED',
+    shippingStatus: 'DELIVERED',
+    defaultNoteAr: 'مكتمل',
+  },
+  RETURNED: {
+    orderStatus: 'RETURNED',
+    shippingStatus: 'RETURNED',
+    defaultNoteAr: 'مرتجع',
+  },
+  CANCELLED: { orderStatus: 'CANCELLED', defaultNoteAr: 'ملغى' },
+};
+
+export function resolveOrderDisplayStatus(order: {
+  orderStatus: OrderStatus;
+  shippingStatus: ShippingStatus;
+  shippingAddressSnap?: unknown;
+}): OrderLifecycleStatus {
+  const snap =
+    order.shippingAddressSnap && typeof order.shippingAddressSnap === 'object'
+      ? (order.shippingAddressSnap as Record<string, unknown>)
+      : {};
+  const saved = typeof snap.stageStatus === 'string' ? snap.stageStatus : null;
+  if (saved && (ORDER_LIFECYCLE_STATUSES as readonly string[]).includes(saved)) {
+    return saved as OrderLifecycleStatus;
+  }
+  if (order.orderStatus === 'CANCELLED') return 'CANCELLED';
+  if (order.orderStatus === 'RETURNED' || order.shippingStatus === 'RETURNED') return 'RETURNED';
+  if (order.shippingStatus === 'OUT_FOR_DELIVERY') return 'OUT_FOR_DELIVERY';
+  if (order.shippingStatus === 'SHIPPED' || order.shippingStatus === 'IN_TRANSIT') return 'SHIPPED';
+  if (order.shippingStatus === 'DELIVERED') {
+    return order.orderStatus === 'COMPLETED' ? 'COMPLETED' : 'DELIVERED';
+  }
+  if (order.orderStatus === 'CONFIRMED') return 'PAID_CONFIRMED';
+  return order.orderStatus;
+}
+
 const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  PENDING: ['CONFIRMED', 'PROCESSING', 'CANCELLED'],
-  CONFIRMED: ['PROCESSING', 'COMPLETED', 'CANCELLED'],
-  PROCESSING: ['COMPLETED', 'CANCELLED'],
+  PENDING: ['CONFIRMED', 'PROCESSING', 'COMPLETED', 'CANCELLED'],
+  CONFIRMED: ['PROCESSING', 'COMPLETED', 'CANCELLED', 'RETURNED'],
+  PROCESSING: ['COMPLETED', 'CANCELLED', 'RETURNED'],
   COMPLETED: ['RETURNED'],
   CANCELLED: [],
   RETURNED: [],
@@ -370,10 +467,25 @@ export class OrdersService {
 
   async transitionOrderStatus(
     orderId: string,
-    nextStatus: OrderStatus,
+    requestedStatus: OrderLifecycleStatus | OrderStatus,
     actorId: string,
     note?: string,
+    overrides?: {
+      paymentStatus?: PaymentStatus;
+      shippingStatus?: ShippingStatus;
+      carrierName?: string;
+    },
   ) {
+    const stageKey: OrderLifecycleStatus = (ORDER_LIFECYCLE_STATUSES as readonly string[]).includes(
+      requestedStatus,
+    )
+      ? (requestedStatus as OrderLifecycleStatus)
+      : 'PENDING';
+    const target = LIFECYCLE_STAGE_MAP[stageKey];
+    const nextOrderStatus = target.orderStatus;
+    const nextPaymentStatus = overrides?.paymentStatus ?? target.paymentStatus;
+    const nextShippingStatus = overrides?.shippingStatus ?? target.shippingStatus;
+
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id: orderId },
@@ -381,33 +493,79 @@ export class OrdersService {
       });
       if (!order) throw new NotFoundException('Order not found');
 
-      if (order.orderStatus !== nextStatus) {
+      if (order.orderStatus !== nextOrderStatus) {
         const allowed = ALLOWED_ORDER_TRANSITIONS[order.orderStatus] ?? [];
-        if (!allowed.includes(nextStatus)) {
+        if (!allowed.includes(nextOrderStatus)) {
           throw new ConflictException(
-            `Invalid order status transition from ${order.orderStatus} to ${nextStatus}`,
+            `Invalid order status transition from ${order.orderStatus} to ${nextOrderStatus}`,
           );
         }
       }
 
+      const prevSnap =
+        order.shippingAddressSnap && typeof order.shippingAddressSnap === 'object'
+          ? { ...(order.shippingAddressSnap as Record<string, unknown>) }
+          : {};
+      const updatedSnap: Record<string, unknown> = {
+        ...prevSnap,
+        stageStatus: stageKey,
+        ...(overrides?.carrierName?.trim() ? { carrierName: overrides.carrierName.trim() } : {}),
+      };
+
       const updated = await tx.order.update({
         where: { id: orderId },
-        data: { orderStatus: nextStatus },
+        data: {
+          orderStatus: nextOrderStatus,
+          ...(nextPaymentStatus ? { paymentStatus: nextPaymentStatus } : {}),
+          ...(nextShippingStatus ? { shippingStatus: nextShippingStatus } : {}),
+          shippingAddressSnap: updatedSnap as Prisma.InputJsonValue,
+        },
       });
 
+      const historyNote = note?.trim() || target.defaultNoteAr;
       await tx.orderStatusHistory.create({
         data: {
           orderId,
           domain: 'ORDER',
           fromStatus: order.orderStatus,
-          toStatus: nextStatus,
-          note: note?.trim() || null,
+          toStatus: stageKey,
+          note: historyNote,
           actorId,
         },
       });
 
+      if (nextPaymentStatus && nextPaymentStatus !== order.paymentStatus) {
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId,
+            domain: 'PAYMENT',
+            fromStatus: order.paymentStatus,
+            toStatus: nextPaymentStatus,
+            note: historyNote,
+            actorId,
+          },
+        });
+      }
+
+      if (nextShippingStatus && nextShippingStatus !== order.shippingStatus) {
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId,
+            domain: 'SHIPPING',
+            fromStatus: order.shippingStatus,
+            toStatus: nextShippingStatus,
+            note: historyNote,
+            actorId,
+          },
+        });
+      }
+
       // Release reserved stock if cancelled prior to capture/shipment
-      if (nextStatus === 'CANCELLED' && order.orderStatus !== 'CANCELLED' && order.paymentStatus !== 'PAID') {
+      if (
+        nextOrderStatus === 'CANCELLED' &&
+        order.orderStatus !== 'CANCELLED' &&
+        order.paymentStatus !== 'PAID'
+      ) {
         for (const item of order.items) {
           await this.inventoryService.releaseReservedStock(
             {
@@ -429,6 +587,7 @@ export class OrdersService {
 
       return {
         ...updated,
+        displayStatus: resolveOrderDisplayStatus(updated),
         statusHistory,
         timeline: statusHistory,
       };
@@ -525,6 +684,7 @@ export class OrdersService {
 
       return {
         ...updated,
+        displayStatus: resolveOrderDisplayStatus(updated),
         bankTransferReceipt:
           typeof updatedSnap.bankTransferReceipt === 'string'
             ? updatedSnap.bankTransferReceipt
@@ -568,6 +728,7 @@ export class OrdersService {
     return {
       orderNumber: order.orderNumber,
       orderStatus: order.orderStatus,
+      displayStatus: resolveOrderDisplayStatus(order),
       paymentStatus: order.paymentStatus,
       shippingStatus: order.shippingStatus,
       currencyCode: order.currencyCode,

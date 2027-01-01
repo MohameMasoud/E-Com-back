@@ -2,6 +2,8 @@ import {
   Body,
   Controller,
   Get,
+  HttpCode,
+  HttpStatus,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -10,9 +12,11 @@ import {
   Req,
   UseGuards,
 } from '@nestjs/common';
+import type { RawBodyRequest } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { ShippingStatus } from '@prisma/client';
 import { IsArray, IsInt, IsEnum, IsOptional, IsString, IsUUID, Matches, Min } from 'class-validator';
+import type { Request } from 'express';
 import { PrismaService } from '../../database/prisma.service';
 import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
@@ -58,6 +62,21 @@ class UpdateShipmentStatusDto {
   @ApiProperty({ enum: ShippingStatus }) @IsEnum(ShippingStatus) status!: ShippingStatus;
   @ApiPropertyOptional() @IsOptional() @IsString() location?: string;
   @ApiProperty() @IsString() description!: string;
+}
+
+class CarrierWebhookDto {
+  @ApiPropertyOptional() @IsOptional() @IsString() trackingNumber?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() orderNumber?: string;
+  @ApiProperty({ example: 'OUT_FOR_DELIVERY' }) @IsString() status!: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() location?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() note?: string;
+}
+
+class SimulateCarrierStatusDto {
+  @ApiProperty({ example: 'IN_TRANSIT' }) @IsString() status!: string;
+  @ApiPropertyOptional({ example: 'smsa' }) @IsOptional() @IsString() carrierKey?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() location?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() note?: string;
 }
 
 @ApiTags('Shipping')
@@ -168,6 +187,57 @@ export class ShippingController {
       nextStatus: dto.status,
       location: dto.location,
       description: dto.description,
+      actorId: req.user!.sub,
+    });
+    return { success: true, data };
+  }
+
+  @Post('webhooks/:carrierKey')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Receive shipping status updates directly from carrier webhook' })
+  async carrierWebhook(
+    @Param('carrierKey') carrierKey: string,
+    @Body() dto: CarrierWebhookDto,
+    @Req() req: RawBodyRequest<Request>,
+  ) {
+    const data = await this.shippingService.handleCarrierWebhook({
+      carrierKey,
+      payload: dto,
+      headers: req.headers,
+      rawBody: req.rawBody,
+    });
+    return { success: true, data };
+  }
+
+  @Post('shipments/:id/sync')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({ summary: 'Pull latest shipment status from carrier and sync into order (Admin)' })
+  async syncShipment(
+    @Param('id', ParseUUIDPipe) id: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const data = await this.shippingService.syncShipmentStatus(id, req.user!.sub);
+    return { success: true, data };
+  }
+
+  @Post('orders/:orderId/simulate-status')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({ summary: 'Simulate receiving a status update from the shipping carrier for an order (Admin)' })
+  async simulateCarrierStatus(
+    @Param('orderId', ParseUUIDPipe) orderId: string,
+    @Req() req: AuthenticatedRequest,
+    @Body() dto: SimulateCarrierStatusDto,
+  ) {
+    const data = await this.shippingService.simulateCarrierOrderStatus({
+      orderId,
+      status: dto.status,
+      carrierKey: dto.carrierKey,
+      location: dto.location,
+      note: dto.note,
       actorId: req.user!.sub,
     });
     return { success: true, data };

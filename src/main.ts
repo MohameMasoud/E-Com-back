@@ -28,7 +28,7 @@ async function bootstrap(): Promise<void> {
       [
         frontendUrl,
         dashboardUrl,
-        ...(env !== 'production' ? ['http://localhost:3000'] : []),
+        ...(env !== 'production' ? ['http://localhost:3000', 'http://127.0.0.1:3000'] : []),
       ]
         .flatMap((value) => value.split(','))
         .map((origin) => origin.trim())

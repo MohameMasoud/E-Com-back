@@ -27,6 +27,7 @@ export interface OtpChallengeResponse {
   maskedDestination: string;
   expiresInSeconds: number;
   resendAfterSeconds: number;
+  devPreviewCode?: string;
 }
 
 @Injectable()
@@ -91,7 +92,7 @@ export class OtpService {
     identifier: string,
     code: string,
     challengeId: string,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const webhookUrl =
       channel === 'sms'
         ? this.config.get('OTP_SMS_WEBHOOK_URL', { infer: true })?.trim()
@@ -100,10 +101,10 @@ export class OtpService {
     if (!webhookUrl) {
       if (this.config.get('APP_ENV', { infer: true }) !== 'production') {
         this.logger.log(
-          `OTP challenge ${challengeId} generated for ${channel}:${this.maskDestination(channel, identifier)} (no outbound webhook configured)`,
+          `[DEV OTP] challenge=${challengeId} channel=${channel} to=${this.maskDestination(channel, identifier)} code=${code} (no outbound webhook configured)`,
         );
       }
-      return;
+      return false;
     }
 
     const controller = new AbortController();
@@ -123,9 +124,12 @@ export class OtpService {
       });
       if (!response.ok) {
         this.logger.warn(`OTP webhook delivery returned HTTP ${response.status} for challenge ${challengeId}`);
+        return false;
       }
+      return true;
     } catch {
       this.logger.warn(`OTP webhook delivery failed for challenge ${challengeId}`);
+      return false;
     } finally {
       clearTimeout(timer);
     }
@@ -193,7 +197,13 @@ export class OtpService {
       },
     });
 
-    await this.dispatchCode(params.channel, normalizedIdentifier, code, challengeId);
+    const deliveredViaWebhook = await this.dispatchCode(
+      params.channel,
+      normalizedIdentifier,
+      code,
+      challengeId,
+    );
+    const isProd = this.config.get('APP_ENV', { infer: true }) === 'production';
 
     return {
       challengeId,
@@ -201,6 +211,7 @@ export class OtpService {
       maskedDestination: this.maskDestination(params.channel, normalizedIdentifier),
       expiresInSeconds: OTP_TTL_SECONDS,
       resendAfterSeconds: OTP_RESEND_COOLDOWN_SECONDS,
+      ...(!isProd && !deliveredViaWebhook ? { devPreviewCode: code } : {}),
     };
   }
 

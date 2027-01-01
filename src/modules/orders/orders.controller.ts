@@ -38,7 +38,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
-import { OrderStatus } from '@prisma/client';
+import { PaymentStatus, ShippingStatus } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { mkdir, writeFile } from 'fs/promises';
 import { memoryStorage } from 'multer';
@@ -49,7 +49,12 @@ import { OptionalJwtAuthGuard } from '../../common/auth/optional-jwt-auth.guard'
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequireActor, RequirePermissions } from '../../common/auth/permissions.decorator';
 import { IsSaudiPhone } from '../../common/validators/saudi.validators';
-import { OrdersService } from './orders.service';
+import {
+  ORDER_LIFECYCLE_STATUSES,
+  OrdersService,
+  resolveOrderDisplayStatus,
+  type OrderLifecycleStatus,
+} from './orders.service';
 
 const MAX_RECEIPT_BYTES = 5 * 1024 * 1024; // 5 MB
 
@@ -155,7 +160,21 @@ class CreateOrderDto {
 }
 
 class UpdateOrderStatusDto {
-  @ApiProperty({ enum: OrderStatus }) @IsEnum(OrderStatus) status!: OrderStatus;
+  @ApiProperty({ enum: ORDER_LIFECYCLE_STATUSES })
+  @IsIn(ORDER_LIFECYCLE_STATUSES)
+  status!: OrderLifecycleStatus;
+
+  @ApiPropertyOptional({ enum: PaymentStatus })
+  @IsOptional()
+  @IsEnum(PaymentStatus)
+  paymentStatus?: PaymentStatus;
+
+  @ApiPropertyOptional({ enum: ShippingStatus })
+  @IsOptional()
+  @IsEnum(ShippingStatus)
+  shippingStatus?: ShippingStatus;
+
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) carrierName?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() note?: string;
 }
 
@@ -313,7 +332,11 @@ export class OrdersController {
     });
     return {
       success: true,
-      data: data.map((order) => ({ ...order, timeline: order.statusHistory })),
+      data: data.map((order) => ({
+        ...order,
+        displayStatus: resolveOrderDisplayStatus(order),
+        timeline: order.statusHistory,
+      })),
     };
   }
 
@@ -337,6 +360,7 @@ export class OrdersController {
       success: true,
       data: data.map((order) => ({
         ...order,
+        displayStatus: resolveOrderDisplayStatus(order),
         bankTransferReceipt: extractReceiptUrl(order.shippingAddressSnap),
         timeline: order.statusHistory,
       })),
@@ -365,6 +389,7 @@ export class OrdersController {
       success: true,
       data: {
         ...order,
+        displayStatus: resolveOrderDisplayStatus(order),
         bankTransferReceipt: extractReceiptUrl(order.shippingAddressSnap),
         timeline: order.statusHistory,
       },
@@ -386,6 +411,11 @@ export class OrdersController {
       dto.status,
       req.user!.sub,
       dto.note,
+      {
+        paymentStatus: dto.paymentStatus,
+        shippingStatus: dto.shippingStatus,
+        carrierName: dto.carrierName,
+      },
     );
     return { success: true, data };
   }

@@ -12,21 +12,39 @@ export class RegisterCustomerDto {
   @IsStrongPassword()
   password!: string;
 
-  @ApiProperty()
+  @ApiPropertyOptional()
+  @IsOptional()
   @IsString()
   @MinLength(1)
-  firstName!: string;
+  firstName?: string;
 
-  @ApiProperty()
+  @ApiPropertyOptional()
+  @IsOptional()
   @IsString()
   @MinLength(1)
-  lastName!: string;
+  lastName?: string;
+
+  @ApiPropertyOptional({ example: 'أحمد العتيبي' })
+  @IsOptional()
+  @IsString()
+  @MinLength(1)
+  fullName?: string;
 
   @ApiPropertyOptional({ example: '0501234567' })
   @IsOptional()
   @IsString()
   @IsSaudiPhone()
   phone?: string;
+
+  @ApiPropertyOptional({ example: 'الرياض' })
+  @IsOptional()
+  @IsString()
+  city?: string;
+
+  @ApiPropertyOptional({ example: 'طريق الملك فهد' })
+  @IsOptional()
+  @IsString()
+  address?: string;
 }
 
 export class LoginDto {

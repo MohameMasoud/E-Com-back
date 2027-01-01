@@ -1,8 +1,19 @@
-import { ConflictException, Injectable, NotFoundException, ServiceUnavailableException } from '@nestjs/common';
-import { Prisma, ShippingStatus } from '@prisma/client';
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+  ServiceUnavailableException,
+  UnauthorizedException,
+} from '@nestjs/common';
+import { OrderStatus, Prisma, ShippingStatus } from '@prisma/client';
+import { createHmac, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
+import { CryptoVaultService } from '../security/crypto-vault.service';
 import type { ShippingRateOption, ShippingRateQuery, TrackingResult } from './contracts/shipping-provider.interface';
 import { ShippingProviderRegistry } from './registry/shipping-provider.registry';
+
+const ALLOWED_CARRIER_KEYS = new Set(['aramex', 'smsa', 'dhl', 'spl', 'redbox', 'manual']);
 
 const ALLOWED_SHIPPING_TRANSITIONS: Record<ShippingStatus, ShippingStatus[]> = {
   NOT_SHIPPED: ['READY_FOR_SHIPMENT', 'SHIPPED'],
@@ -15,15 +26,90 @@ const ALLOWED_SHIPPING_TRANSITIONS: Record<ShippingStatus, ShippingStatus[]> = {
   RETURNED: [],
 };
 
+export interface NormalizedCarrierStatus {
+  shippingStatus: ShippingStatus;
+  displayStatus: string;
+  orderStatus?: OrderStatus;
+  noteAr: string;
+}
+
+export function normalizeCarrierStatus(rawStatus: string, carrierName = ''): NormalizedCarrierStatus {
+  const s = rawStatus.trim().toUpperCase().replace(/[\s-]+/g, '_');
+  const suffix = carrierName.trim() ? ` ${carrierName.trim()}` : '';
+
+  if (['READY', 'READY_FOR_SHIPMENT', 'MANIFESTED', 'LABEL_CREATED', 'DATA_RECEIVED', 'CREATED', 'AWAITING_PICKUP'].includes(s)) {
+    return {
+      shippingStatus: 'READY_FOR_SHIPMENT',
+      displayStatus: 'PROCESSING',
+      orderStatus: 'PROCESSING',
+      noteAr: 'الطلب قيد التجهيز',
+    };
+  }
+  if (['SHIPPED', 'PICKED_UP', 'COLLECTED', 'RECEIVED_BY_CARRIER', 'DEPARTED_FACILITY', 'IN_WAREHOUSE', 'HANDED_TO_CARRIER'].includes(s)) {
+    return {
+      shippingStatus: 'SHIPPED',
+      displayStatus: 'SHIPPED',
+      orderStatus: 'PROCESSING',
+      noteAr: `تم تسليم الطلب لشركة الشحن${suffix}`,
+    };
+  }
+  if (['IN_TRANSIT', 'TRANSIT', 'IN_FLIGHT', 'ARRIVED_AT_HUB', 'ON_THE_WAY'].includes(s)) {
+    return {
+      shippingStatus: 'IN_TRANSIT',
+      displayStatus: 'IN_TRANSIT',
+      orderStatus: 'PROCESSING',
+      noteAr: 'الشحنة في الطريق للعميل',
+    };
+  }
+  if (['OUT_FOR_DELIVERY', 'WITH_COURIER', 'WITH_DRIVER', 'ASSIGNED_TO_COURIER', 'OFD'].includes(s)) {
+    return {
+      shippingStatus: 'OUT_FOR_DELIVERY',
+      displayStatus: 'OUT_FOR_DELIVERY',
+      orderStatus: 'PROCESSING',
+      noteAr: 'الشحنة خرجت مع المندوب',
+    };
+  }
+  if (['DELIVERED', 'POD', 'COMPLETED', 'SIGNED'].includes(s)) {
+    return {
+      shippingStatus: 'DELIVERED',
+      displayStatus: 'DELIVERED',
+      orderStatus: 'COMPLETED',
+      noteAr: 'تم التسليم للعميل',
+    };
+  }
+  if (['RETURNED', 'RTO', 'RETURN_TO_SENDER', 'RETURN_COMPLETED', 'RTS'].includes(s)) {
+    return {
+      shippingStatus: 'RETURNED',
+      displayStatus: 'RETURNED',
+      orderStatus: 'RETURNED',
+      noteAr: 'مرتجع',
+    };
+  }
+  if (['DELIVERY_FAILED', 'FAILED', 'FAILED_ATTEMPT', 'UNDELIVERED', 'EXCEPTION'].includes(s)) {
+    return {
+      shippingStatus: 'DELIVERY_FAILED',
+      displayStatus: 'OUT_FOR_DELIVERY',
+      noteAr: 'تعذر تسليم الشحنة مؤقتاً',
+    };
+  }
+
+  throw new BadRequestException(`Unsupported carrier status "${rawStatus}"`);
+}
+
+function mapShippingToOrderSync(shippingStatus: ShippingStatus, carrierName = ''): NormalizedCarrierStatus {
+  return normalizeCarrierStatus(shippingStatus, carrierName);
+}
+
 /**
  * Independent Shipping Service.
- * Zero dependency on PaymentsModule; communicates with Orders strictly via shippingStatus and orderId.
+ * Zero dependency on PaymentsModule; communicates with Orders strictly via shippingStatus, orderStatus, and stageStatus.
  */
 @Injectable()
 export class ShippingService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly registry: ShippingProviderRegistry,
+    private readonly vault: CryptoVaultService,
   ) {}
 
   async calculateRates(query: ShippingRateQuery): Promise<ShippingRateOption[]> {
@@ -61,7 +147,7 @@ export class ShippingService {
   }) {
     const order = await this.prisma.order.findUnique({
       where: { id: input.orderId },
-      select: { id: true, shippingStatus: true },
+      select: { id: true, orderStatus: true, shippingStatus: true, shippingAddressSnap: true },
     });
     if (!order) throw new NotFoundException('Order not found');
 
@@ -76,6 +162,12 @@ export class ShippingService {
     });
 
     const now = new Date();
+    const sync = mapShippingToOrderSync(createdResult.status, createdResult.carrierName);
+    const prevSnap =
+      order.shippingAddressSnap && typeof order.shippingAddressSnap === 'object'
+        ? (order.shippingAddressSnap as Record<string, unknown>)
+        : {};
+
     return this.prisma.$transaction(async (tx) => {
       const shipment = await tx.shipment.create({
         data: {
@@ -92,8 +184,8 @@ export class ShippingService {
               status: createdResult.status,
               description:
                 createdResult.status === 'SHIPPED'
-                  ? `Shipped via ${createdResult.carrierName}`
-                  : 'Shipment prepared for dispatch',
+                  ? `تم تسليم الطلب لشركة الشحن ${createdResult.carrierName}`
+                  : 'الطلب جاهز للشحن',
               occurredAt: now,
             },
           },
@@ -104,7 +196,20 @@ export class ShippingService {
       if (order.shippingStatus !== createdResult.status) {
         await tx.order.update({
           where: { id: input.orderId },
-          data: { shippingStatus: createdResult.status },
+          data: {
+            shippingStatus: createdResult.status,
+            ...(sync.orderStatus &&
+            order.orderStatus !== 'CANCELLED' &&
+            order.orderStatus !== 'RETURNED'
+              ? { orderStatus: sync.orderStatus }
+              : {}),
+            shippingAddressSnap: {
+              ...prevSnap,
+              stageStatus: sync.displayStatus,
+              carrierName: createdResult.carrierName,
+              ...(input.carrierKey ? { carrierKey: input.carrierKey } : {}),
+            } as Prisma.InputJsonValue,
+          },
         });
         await tx.orderStatusHistory.create({
           data: {
@@ -112,7 +217,7 @@ export class ShippingService {
             domain: 'SHIPPING',
             fromStatus: order.shippingStatus,
             toStatus: createdResult.status,
-            note: `Carrier: ${createdResult.carrierName}`,
+            note: sync.noteAr,
             actorId: input.actorId,
           },
         });
@@ -128,19 +233,41 @@ export class ShippingService {
     location?: string;
     description: string;
     actorId: string;
+    allowAnyCarrierTransition?: boolean;
   }) {
     return this.prisma.$transaction(async (tx) => {
-      const shipment = await tx.shipment.findUnique({ where: { id: input.shipmentId } });
+      const shipment = await tx.shipment.findUnique({
+        where: { id: input.shipmentId },
+        include: {
+          order: {
+            select: {
+              id: true,
+              orderStatus: true,
+              shippingStatus: true,
+              shippingAddressSnap: true,
+            },
+          },
+        },
+      });
       if (!shipment) throw new NotFoundException('Shipment not found');
 
-      const allowed = ALLOWED_SHIPPING_TRANSITIONS[shipment.status] ?? [];
-      if (!allowed.includes(input.nextStatus)) {
-        throw new ConflictException(
-          `Invalid shipment status transition from ${shipment.status} to ${input.nextStatus}`,
-        );
+      if (!input.allowAnyCarrierTransition) {
+        const allowed = ALLOWED_SHIPPING_TRANSITIONS[shipment.status] ?? [];
+        if (shipment.status !== input.nextStatus && !allowed.includes(input.nextStatus)) {
+          throw new ConflictException(
+            `Invalid shipment status transition from ${shipment.status} to ${input.nextStatus}`,
+          );
+        }
       }
 
       const now = new Date();
+      const sync = mapShippingToOrderSync(input.nextStatus, shipment.carrierName);
+      const description = input.description.trim() || sync.noteAr;
+      const prevSnap =
+        shipment.order.shippingAddressSnap && typeof shipment.order.shippingAddressSnap === 'object'
+          ? (shipment.order.shippingAddressSnap as Record<string, unknown>)
+          : {};
+
       const updated = await tx.shipment.update({
         where: { id: input.shipmentId },
         data: {
@@ -151,7 +278,7 @@ export class ShippingService {
             create: {
               status: input.nextStatus,
               location: input.location ?? null,
-              description: input.description,
+              description,
               occurredAt: now,
             },
           },
@@ -159,9 +286,21 @@ export class ShippingService {
         include: { trackingEvents: { orderBy: { occurredAt: 'desc' } } },
       });
 
+      const nextOrderStatus =
+        shipment.order.orderStatus === 'CANCELLED'
+          ? 'CANCELLED'
+          : sync.orderStatus ?? shipment.order.orderStatus;
+
       await tx.order.update({
         where: { id: shipment.orderId },
-        data: { shippingStatus: input.nextStatus },
+        data: {
+          shippingStatus: input.nextStatus,
+          orderStatus: nextOrderStatus,
+          shippingAddressSnap: {
+            ...prevSnap,
+            stageStatus: sync.displayStatus,
+          } as Prisma.InputJsonValue,
+        },
       });
 
       await tx.orderStatusHistory.create({
@@ -169,14 +308,212 @@ export class ShippingService {
           orderId: shipment.orderId,
           domain: 'SHIPPING',
           fromStatus: shipment.status,
-          toStatus: input.nextStatus,
-          note: input.description,
+          toStatus: sync.displayStatus,
+          note: description,
           actorId: input.actorId,
         },
       });
 
       return updated;
     });
+  }
+
+  private async verifyCarrierWebhookSignature(
+    carrierKey: string,
+    rawBody: Buffer | undefined,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<void> {
+    const creds = await this.vault.getDecryptedCredentials('shipping', carrierKey);
+    const webhookSecret = creds?.webhookSecret?.trim() || creds?.WEBHOOK_SECRET?.trim();
+    if (!webhookSecret) return;
+
+    const headerVal = (name: string): string => {
+      const v = headers[name.toLowerCase()];
+      return Array.isArray(v) ? v[0] ?? '' : v ?? '';
+    };
+
+    const providedToken = headerVal('x-webhook-token') || headerVal('x-carrier-token');
+    if (providedToken) {
+      const a = Buffer.from(providedToken.trim());
+      const b = Buffer.from(webhookSecret);
+      if (a.length === b.length && timingSafeEqual(a, b)) return;
+      throw new UnauthorizedException('Invalid carrier webhook token');
+    }
+
+    const providedSig =
+      headerVal('x-webhook-signature') ||
+      headerVal('x-carrier-signature') ||
+      headerVal('x-signature');
+    if (!providedSig || !rawBody) {
+      throw new UnauthorizedException('Missing carrier webhook signature');
+    }
+
+    const expected = createHmac('sha256', webhookSecret).update(rawBody).digest('hex');
+    const cleanSig = providedSig.trim().replace(/^sha256=/i, '');
+    const bufA = Buffer.from(cleanSig, 'utf8');
+    const bufB = Buffer.from(expected, 'utf8');
+    if (bufA.length !== bufB.length || !timingSafeEqual(bufA, bufB)) {
+      throw new UnauthorizedException('Invalid carrier webhook signature');
+    }
+  }
+
+  async handleCarrierWebhook(params: {
+    carrierKey: string;
+    payload: {
+      trackingNumber?: string;
+      orderNumber?: string;
+      status: string;
+      location?: string;
+      note?: string;
+    };
+    headers: Record<string, string | string[] | undefined>;
+    rawBody?: Buffer;
+  }) {
+    const carrierKey = params.carrierKey.trim().toLowerCase();
+    if (!ALLOWED_CARRIER_KEYS.has(carrierKey)) {
+      throw new NotFoundException(`Unknown shipping carrier "${params.carrierKey}"`);
+    }
+
+    await this.verifyCarrierWebhookSignature(carrierKey, params.rawBody, params.headers);
+
+    const trackingNumber = params.payload.trackingNumber?.trim();
+    const orderNumber = params.payload.orderNumber?.trim();
+    if (!trackingNumber && !orderNumber) {
+      throw new BadRequestException('Either trackingNumber or orderNumber is required');
+    }
+
+    let shipment = trackingNumber
+      ? await this.prisma.shipment.findFirst({
+          where: { trackingNumber },
+          orderBy: { createdAt: 'desc' },
+        })
+      : null;
+
+    if (!shipment && orderNumber) {
+      const order = await this.prisma.order.findUnique({
+        where: { orderNumber },
+        include: { shipments: { orderBy: { createdAt: 'desc' }, take: 1 } },
+      });
+      if (!order) throw new NotFoundException('Order not found for webhook');
+      shipment = order.shipments[0] ?? null;
+      if (!shipment) {
+        shipment = await this.createManualShipment({
+          orderId: order.id,
+          carrierKey,
+          carrierName: carrierKey.toUpperCase(),
+          trackingNumber: trackingNumber || `${carrierKey.slice(0, 3).toUpperCase()}-${order.orderNumber}`,
+          actorId: `webhook:${carrierKey}`,
+        });
+      }
+    }
+
+    if (!shipment) {
+      throw new NotFoundException('Matching shipment not found');
+    }
+
+    const normalized = normalizeCarrierStatus(params.payload.status, shipment.carrierName);
+    const updated = await this.updateShipmentStatus({
+      shipmentId: shipment.id,
+      nextStatus: normalized.shippingStatus,
+      location: params.payload.location,
+      description: params.payload.note?.trim() || normalized.noteAr,
+      actorId: `webhook:${carrierKey}`,
+      allowAnyCarrierTransition: true,
+    });
+
+    return {
+      carrierKey,
+      shipmentId: updated.id,
+      orderId: updated.orderId,
+      trackingNumber: updated.trackingNumber,
+      shippingStatus: updated.status,
+      displayStatus: normalized.displayStatus,
+      description: params.payload.note?.trim() || normalized.noteAr,
+    };
+  }
+
+  async syncShipmentStatus(shipmentId: string, actorId: string) {
+    const shipment = await this.prisma.shipment.findUnique({ where: { id: shipmentId } });
+    if (!shipment) throw new NotFoundException('Shipment not found');
+    if (!shipment.trackingNumber) {
+      throw new BadRequestException('Shipment does not have a tracking number yet');
+    }
+
+    const tracked = await this.trackByNumber(shipment.trackingNumber);
+    const normalized = normalizeCarrierStatus(tracked.status, shipment.carrierName);
+    const latestEvent = tracked.events[0];
+
+    const updated = await this.updateShipmentStatus({
+      shipmentId: shipment.id,
+      nextStatus: normalized.shippingStatus,
+      location: latestEvent?.location ?? undefined,
+      description: latestEvent?.description || normalized.noteAr,
+      actorId,
+      allowAnyCarrierTransition: true,
+    });
+
+    return {
+      shipment: updated,
+      displayStatus: normalized.displayStatus,
+      shippingStatus: updated.status,
+    };
+  }
+
+  async simulateCarrierOrderStatus(params: {
+    orderId: string;
+    status: string;
+    carrierKey?: string;
+    location?: string;
+    note?: string;
+    actorId: string;
+  }) {
+    const order = await this.prisma.order.findUnique({
+      where: { id: params.orderId },
+      include: { shipments: { orderBy: { createdAt: 'desc' }, take: 1 } },
+    });
+    if (!order) throw new NotFoundException('Order not found');
+
+    const snap =
+      order.shippingAddressSnap && typeof order.shippingAddressSnap === 'object'
+        ? (order.shippingAddressSnap as Record<string, unknown>)
+        : {};
+    const carrierKey =
+      params.carrierKey?.trim().toLowerCase() ||
+      (typeof snap.carrierKey === 'string' ? snap.carrierKey : 'manual');
+    const carrierName =
+      typeof snap.carrierName === 'string' && snap.carrierName.trim()
+        ? snap.carrierName.trim()
+        : carrierKey.toUpperCase();
+
+    let shipment = order.shipments[0] ?? null;
+    if (!shipment) {
+      shipment = await this.createManualShipment({
+        orderId: order.id,
+        carrierKey,
+        carrierName,
+        trackingNumber: `${carrierKey.slice(0, 3).toUpperCase()}-${Date.now().toString().slice(-8)}`,
+        actorId: params.actorId,
+      });
+    }
+
+    const normalized = normalizeCarrierStatus(params.status, shipment.carrierName);
+    const updated = await this.updateShipmentStatus({
+      shipmentId: shipment.id,
+      nextStatus: normalized.shippingStatus,
+      location: params.location,
+      description: params.note?.trim() || normalized.noteAr,
+      actorId: params.actorId,
+      allowAnyCarrierTransition: true,
+    });
+
+    return {
+      shipment: updated,
+      orderId: order.id,
+      trackingNumber: updated.trackingNumber,
+      shippingStatus: updated.status,
+      displayStatus: normalized.displayStatus,
+      description: params.note?.trim() || normalized.noteAr,
+    };
   }
 
   async trackByNumber(trackingNumber: string): Promise<TrackingResult> {

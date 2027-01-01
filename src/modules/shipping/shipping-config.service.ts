@@ -286,7 +286,7 @@ export class ShippingConfigService {
 
   /**
    * Public storefront endpoint:
-   * Returns ONLY enabled carriers that are connected in Live mode.
+   * Returns enabled configured carriers (both live and test mode include mode flag for storefront badge).
    */
   async getPublicConfig(): Promise<ShippingConfigPublic> {
     const admin = await this.getAdminConfig();
@@ -297,7 +297,13 @@ export class ShippingConfigService {
         admin.mode === 'manual'
           ? []
           : admin.carriers
-              .filter((c) => c.enabled && c.mode === 'live' && c.configuredOnBackend)
+              .filter(
+                (c) =>
+                  c.enabled &&
+                  c.configuredOnBackend &&
+                  (c.mode === 'live' || c.mode === 'test') &&
+                  c.validationStatus !== 'INVALID',
+              )
               .map(
                 ({
                   configuredOnBackend: _c,
@@ -472,8 +478,10 @@ export class ShippingConfigService {
 
     const maskedKeyHints = stored ? this.vault.maskCredentialsMap(stored) : carrier.maskedKeyHints;
     const requiredKeys = adapter.metadata.requiredEnvKeys;
+    const minFields =
+      carrier.mode === 'test' ? 1 : Math.min(2, requiredKeys.length);
     const hasEnoughVaultFields =
-      stored && Object.keys(stored).length >= Math.min(2, requiredKeys.length);
+      stored && Object.values(stored).filter((v) => String(v ?? '').trim().length > 0).length >= minFields;
 
     if (!envConfigured && !hasEnoughVaultFields) {
       const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
@@ -491,7 +499,10 @@ export class ShippingConfigService {
 
     const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
       validationStatus: 'VALID',
-      validationMessage: `${adapter.metadata.nameEn} credentials verified for ${carrier.mode} mode`,
+      validationMessage:
+        carrier.mode === 'test'
+          ? `${adapter.metadata.nameEn} test/sandbox credentials verified and ready for testing`
+          : `${adapter.metadata.nameEn} credentials verified for live mode`,
       maskedKeyHints,
     });
 

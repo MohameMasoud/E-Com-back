@@ -22,8 +22,10 @@ import {
   RegisterCustomerDto,
 } from './dto/auth.dto';
 
-const REFRESH_COOKIE = 'refresh_token';
+const CUSTOMER_REFRESH_COOKIE = 'customer_refresh_token';
+const ADMIN_REFRESH_COOKIE = 'admin_refresh_token';
 const CUSTOMER_REFRESH_MAX_AGE_SECONDS = 90 * 24 * 60 * 60; // 90 days
+const ADMIN_REFRESH_MAX_AGE_SECONDS = 14 * 24 * 60 * 60; // 14 days
 
 @ApiTags('Auth')
 @Controller('auth')
@@ -33,41 +35,49 @@ export class AuthController {
     private readonly config: ConfigService<AppEnv, true>,
   ) {}
 
-  private setCustomerRefreshCookie(res: Response, token: string): void {
-    const cookieValue = [
-      `${REFRESH_COOKIE}=${encodeURIComponent(token)}`,
-      `Max-Age=${CUSTOMER_REFRESH_MAX_AGE_SECONDS}`,
+  private setRefreshCookie(
+    res: Response,
+    name: string,
+    token: string,
+    maxAgeSeconds: number,
+  ): void {
+    const isProd = this.config.get('APP_ENV', { infer: true }) === 'production';
+    const parts = [
+      `${name}=${encodeURIComponent(token)}`,
+      `Max-Age=${maxAgeSeconds}`,
       'Path=/api/v1/auth',
       'HttpOnly',
-      'Secure',
-      'SameSite=None',
-      'Partitioned',
-    ].join('; ');
-    res.append('Set-Cookie', cookieValue);
+      ...(isProd ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+    ];
+    res.append('Set-Cookie', parts.join('; '));
   }
 
-  private clearCustomerRefreshCookie(res: Response): void {
-    const cookieValue = [
-      `${REFRESH_COOKIE}=`,
+  private clearRefreshCookie(res: Response, name: string): void {
+    const isProd = this.config.get('APP_ENV', { infer: true }) === 'production';
+    const parts = [
+      `${name}=`,
       'Max-Age=0',
       'Path=/api/v1/auth',
       'HttpOnly',
-      'Secure',
-      'SameSite=None',
-      'Partitioned',
-    ].join('; ');
-    res.append('Set-Cookie', cookieValue);
+      ...(isProd ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+    ];
+    res.append('Set-Cookie', parts.join('; '));
+  }
+
+  private setCustomerRefreshCookie(res: Response, token: string): void {
+    this.setRefreshCookie(res, CUSTOMER_REFRESH_COOKIE, token, CUSTOMER_REFRESH_MAX_AGE_SECONDS);
+  }
+
+  private clearCustomerRefreshCookie(res: Response): void {
+    this.clearRefreshCookie(res, CUSTOMER_REFRESH_COOKIE);
   }
 
   private setAdminRefreshCookie(res: Response, token: string): void {
-    const isProd = this.config.get('APP_ENV', { infer: true }) === 'production';
-    res.cookie(REFRESH_COOKIE, token, {
-      httpOnly: true,
-      secure: isProd,
-      sameSite: isProd ? 'none' : 'lax',
-      maxAge: 14 * 24 * 60 * 60 * 1000,
-      path: '/api/v1/auth',
-    });
+    this.setRefreshCookie(res, ADMIN_REFRESH_COOKIE, token, ADMIN_REFRESH_MAX_AGE_SECONDS);
+  }
+
+  private clearAdminRefreshCookie(res: Response): void {
+    this.clearRefreshCookie(res, ADMIN_REFRESH_COOKIE);
   }
 
   @Post('customer/register')
@@ -140,7 +150,7 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     const cookies = (req.cookies ?? {}) as Record<string, string | undefined>;
-    const rawToken = cookies[REFRESH_COOKIE] ?? dto.refreshToken;
+    const rawToken = cookies[CUSTOMER_REFRESH_COOKIE] ?? dto.refreshToken;
     if (!rawToken) {
       throw new UnauthorizedException('Refresh token not provided');
     }
@@ -170,6 +180,7 @@ export class AuthController {
           channel: result.channel,
           maskedDestination: result.maskedDestination,
           resendAfterSeconds: result.resendAfterSeconds,
+          ...(result.devPreviewCode ? { devPreviewCode: result.devPreviewCode } : {}),
         },
       };
     }
@@ -218,7 +229,7 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
   ) {
     const cookies = (req.cookies ?? {}) as Record<string, string | undefined>;
-    const rawToken = cookies[REFRESH_COOKIE] ?? dto.refreshToken;
+    const rawToken = cookies[ADMIN_REFRESH_COOKIE] ?? dto.refreshToken;
     if (!rawToken) {
       throw new UnauthorizedException('Refresh token not provided');
     }
@@ -232,7 +243,7 @@ export class AuthController {
   @ApiOperation({ summary: 'Revoke customer refresh token and clear partitioned session cookie' })
   async logoutCustomer(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     const cookies = (req.cookies ?? {}) as Record<string, string | undefined>;
-    const rawToken = cookies[REFRESH_COOKIE];
+    const rawToken = cookies[CUSTOMER_REFRESH_COOKIE];
     if (rawToken) {
       await this.authService.revokeRefreshToken(rawToken);
     }
@@ -242,15 +253,14 @@ export class AuthController {
 
   @Post('logout')
   @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Revoke refresh token and clear session cookie' })
+  @ApiOperation({ summary: 'Revoke admin refresh token and clear admin session cookie' })
   async logout(@Req() req: Request, @Res({ passthrough: true }) res: Response) {
     const cookies = (req.cookies ?? {}) as Record<string, string | undefined>;
-    const rawToken = cookies[REFRESH_COOKIE];
+    const rawToken = cookies[ADMIN_REFRESH_COOKIE];
     if (rawToken) {
       await this.authService.revokeRefreshToken(rawToken);
     }
-    res.clearCookie(REFRESH_COOKIE, { path: '/api/v1/auth' });
-    this.clearCustomerRefreshCookie(res);
+    this.clearAdminRefreshCookie(res);
     return { success: true };
   }
 }
