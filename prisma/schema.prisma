@@ -437,6 +437,8 @@ model Product {
   descriptionEn  String?       @map("description_en") @db.Text
   regularPrice   Decimal       @map("regular_price") @db.Decimal(12, 2)
   salePrice      Decimal?      @map("sale_price") @db.Decimal(12, 2)
+  regularPriceEgp Decimal?     @map("regular_price_egp") @db.Decimal(12, 2)
+  salePriceEgp    Decimal?     @map("sale_price_egp") @db.Decimal(12, 2)
   hasVariants    Boolean       @default(false) @map("has_variants")
   trackInventory Boolean       @default(true) @map("track_inventory")
   weightGrams    Int           @default(0) @map("weight_grams")
@@ -701,6 +703,7 @@ model Order {
   customerId           String?        @map("customer_id") @db.Uuid
   guestEmail           String?        @map("guest_email") @db.VarChar(191)
   guestPhone           String?        @map("guest_phone") @db.VarChar(32)
+  guestPaymentTokenHash String?       @map("guest_payment_token_hash") @db.VarChar(64)
   countryCode          String         @map("country_code") @db.VarChar(2)
   currencyCode         String         @map("currency_code") @db.VarChar(3)
   orderStatus          OrderStatus    @default(PENDING) @map("order_status")

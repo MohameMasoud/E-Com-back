@@ -9,6 +9,7 @@ import {
   Param,
   ParseUUIDPipe,
   Post,
+  Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
@@ -17,15 +18,18 @@ import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags 
 import { IsOptional, IsString, IsUrl, IsUUID, Matches, MinLength } from 'class-validator';
 import { randomUUID } from 'crypto';
 import type { Request } from 'express';
+import { Throttle } from '@nestjs/throttler';
 import { PrismaService } from '../../database/prisma.service';
 import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-auth.guard';
+import { OptionalJwtAuthGuard } from '../../common/auth/optional-jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
-import { RequireActor, RequirePermissions } from '../../common/auth/permissions.decorator';
+import { RequirePermissions } from '../../common/auth/permissions.decorator';
 import { PaymentGatewaysService } from './payment-gateways.service';
 import { PaymentsService } from './payments.service';
 
 class InitializePaymentDto {
   @ApiProperty() @IsUUID() orderId!: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() @MinLength(32) guestPaymentToken?: string;
   @ApiProperty() @IsString() @MinLength(8) idempotencyKey!: string;
   @ApiProperty() @IsUrl() callbackUrl!: string;
   @ApiPropertyOptional() @IsOptional() @IsUrl() successUrl?: string;
@@ -63,20 +67,20 @@ export class PaymentsController {
 
   @Get('gateways')
   @ApiOperation({ summary: 'List enabled payment gateways for storefront (no secrets)' })
-  async listPublicGateways() {
-    const data = await this.paymentGatewaysService.listPublic();
+  async listPublicGateways(@Query('countryCode') countryCode = 'SA') {
+    const data = await this.paymentGatewaysService.listPublic(countryCode);
     return { success: true, data };
   }
 
   @Post('initialize')
-  @ApiBearerAuth()
-  @UseGuards(JwtAuthGuard, PermissionsGuard)
-  @RequireActor('CUSTOMER')
+  @UseGuards(OptionalJwtAuthGuard)
+  @Throttle({ default: { limit: 8, ttl: 60_000 } })
   @ApiOperation({ summary: 'Initialize payment session via configured country payment provider' })
   async initialize(@Req() req: AuthenticatedRequest, @Body() dto: InitializePaymentDto) {
     const data = await this.paymentsService.initializeForOrder({
       orderId: dto.orderId,
-      actorId: req.user!.sub,
+      actorId: req.user?.actorType === 'CUSTOMER' ? req.user.sub : undefined,
+      guestPaymentToken: dto.guestPaymentToken,
       idempotencyKey: dto.idempotencyKey,
       callbackUrl: dto.callbackUrl,
       successUrl: dto.successUrl,

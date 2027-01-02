@@ -72,10 +72,36 @@ async function main(): Promise<void> {
     },
   });
 
+  await prisma.currency.upsert({
+    where: { code: 'EGP' },
+    update: {},
+    create: {
+      code: 'EGP',
+      nameAr: 'جنيه مصري',
+      nameEn: 'Egyptian Pound',
+      symbolAr: 'ج.م',
+      symbolEn: 'EGP',
+      minorUnitPrecision: 2,
+      isActive: true,
+    },
+  });
+
   // 2. Default Country (Saudi Arabia - providers stay disabled until configured in Phases 4/5)
   await prisma.country.upsert({
     where: { code: 'SA' },
-    update: {},
+    update: {
+      enabledPaymentProviders: [
+        'moyasar',
+        'tap',
+        'hyperpay',
+        'tabby',
+        'tamara',
+        'stcpay',
+        'apple_pay',
+        'cod',
+        'bank_transfer',
+      ],
+    },
     create: {
       code: 'SA',
       nameAr: 'المملكة العربية السعودية',
@@ -89,8 +115,45 @@ async function main(): Promise<void> {
         required: ['recipient', 'phone', 'city', 'street'],
         optional: ['region', 'district', 'postalCode', 'nationalAddressCode'],
       },
-      enabledPaymentProviders: [],
-      enabledShippingProviders: ['manual'],
+      enabledPaymentProviders: [
+        'moyasar',
+        'tap',
+        'hyperpay',
+        'tabby',
+        'tamara',
+        'stcpay',
+        'apple_pay',
+        'cod',
+        'bank_transfer',
+      ],
+      enabledShippingProviders: ['manual', 'aramex'],
+      isActive: true,
+    },
+  });
+
+  await prisma.country.upsert({
+    where: { code: 'EG' },
+    update: {
+      currencyCode: 'EGP',
+      enabledPaymentProviders: ['xpay', 'cod', 'bank_transfer'],
+      enabledShippingProviders: ['manual', 'aramex'],
+      isActive: true,
+    },
+    create: {
+      code: 'EG',
+      nameAr: 'جمهورية مصر العربية',
+      nameEn: 'Egypt',
+      currencyCode: 'EGP',
+      defaultLocale: 'ar-EG',
+      supportedLocales: ['ar-EG', 'en-EG'],
+      phoneCountryCode: '+20',
+      timezone: 'Africa/Cairo',
+      addressSchema: {
+        required: ['recipient', 'phone', 'city', 'street'],
+        optional: ['district', 'postalCode'],
+      },
+      enabledPaymentProviders: ['xpay', 'cod', 'bank_transfer'],
+      enabledShippingProviders: ['manual', 'aramex'],
       isActive: true,
     },
   });
@@ -106,6 +169,23 @@ async function main(): Promise<void> {
         nameAr: 'ضريبة القيمة المضافة',
         nameEn: 'VAT',
         taxRate: new Prisma.Decimal('0.1500'),
+        isTaxInclusive: true,
+        isDefault: true,
+        isActive: true,
+      },
+    });
+  }
+
+  const existingEgyptTax = await prisma.taxConfiguration.findFirst({
+    where: { countryCode: 'EG', isDefault: true },
+  });
+  if (!existingEgyptTax) {
+    await prisma.taxConfiguration.create({
+      data: {
+        countryCode: 'EG',
+        nameAr: 'ضريبة القيمة المضافة',
+        nameEn: 'Value Added Tax',
+        taxRate: new Prisma.Decimal('0.1400'),
         isTaxInclusive: true,
         isDefault: true,
         isActive: true,

@@ -59,4 +59,12 @@ export interface ShippingProvider {
   getRates(query: ShippingRateQuery): Promise<ShippingRateOption[]>;
   createShipment(input: CreateShipmentInput): Promise<ShipmentResult>;
   trackShipment(trackingNumber: string): Promise<TrackingResult | null>;
+  fetchCities?(countryCode: string, state?: string, nameStartsWith?: string): Promise<unknown>;
+  validateAddress?(input: {
+    countryCode: string;
+    city: string;
+    line1: string;
+    line2?: string;
+    postcode?: string;
+  }): Promise<unknown>;
 }

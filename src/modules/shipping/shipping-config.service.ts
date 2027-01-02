@@ -7,10 +7,6 @@ import {
   type ValidationStatus,
 } from '../security/crypto-vault.service';
 import { AramexShippingProvider } from './providers/carriers/aramex.provider';
-import { DhlShippingProvider } from './providers/carriers/dhl.provider';
-import { RedboxShippingProvider } from './providers/carriers/redbox.provider';
-import { SmsaShippingProvider } from './providers/carriers/smsa.provider';
-import { SplShippingProvider } from './providers/carriers/spl.provider';
 import type { BaseCarrierShippingAdapter } from './providers/carriers/base-carrier.provider';
 
 export type ShippingPlatformMode = 'manual' | 'carrier' | 'hybrid';
@@ -28,7 +24,7 @@ export interface ManualShippingConfig {
 }
 
 export interface StoredCarrierConfig {
-  key: 'aramex' | 'smsa' | 'dhl' | 'spl' | 'redbox';
+  key: 'aramex';
   nameAr: string;
   nameEn: string;
   enabled: boolean;
@@ -62,6 +58,12 @@ export interface ShippingConfigAdmin {
 
 const SETTING_KEY = 'shipping_config';
 
+function getSettingKey(countryCode: string): string {
+  const code = countryCode.trim().toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) throw new BadRequestException('Invalid shipping country code');
+  return code === 'SA' ? SETTING_KEY : `${SETTING_KEY}_${code}`;
+}
+
 const DEFAULT_MANUAL_CONFIG: ManualShippingConfig = {
   enabled: true,
   labelAr: 'شحن قياسي (مندوب المتجر)',
@@ -86,54 +88,6 @@ const DEFAULT_CARRIERS: StoredCarrierConfig[] = [
     estimatedDaysMin: 2,
     estimatedDaysMax: 4,
   },
-  {
-    key: 'smsa',
-    nameAr: 'سمسا إكسبرس (SMSA)',
-    nameEn: 'SMSA Express',
-    enabled: false,
-    isDefault: false,
-    mode: 'test',
-    flatRate: 25,
-    freeShippingThreshold: 300,
-    estimatedDaysMin: 1,
-    estimatedDaysMax: 3,
-  },
-  {
-    key: 'dhl',
-    nameAr: 'دي إتش إل (DHL)',
-    nameEn: 'DHL Express',
-    enabled: false,
-    isDefault: false,
-    mode: 'test',
-    flatRate: 45,
-    freeShippingThreshold: 500,
-    estimatedDaysMin: 1,
-    estimatedDaysMax: 2,
-  },
-  {
-    key: 'spl',
-    nameAr: 'سبل - البريد السعودي (SPL)',
-    nameEn: 'SPL (Saudi Post)',
-    enabled: false,
-    isDefault: false,
-    mode: 'test',
-    flatRate: 20,
-    freeShippingThreshold: 300,
-    estimatedDaysMin: 3,
-    estimatedDaysMax: 6,
-  },
-  {
-    key: 'redbox',
-    nameAr: 'ريد بوكس (RedBox)',
-    nameEn: 'RedBox',
-    enabled: false,
-    isDefault: false,
-    mode: 'test',
-    flatRate: 18,
-    freeShippingThreshold: 250,
-    estimatedDaysMin: 2,
-    estimatedDaysMax: 4,
-  },
 ];
 
 @Injectable()
@@ -144,17 +98,9 @@ export class ShippingConfigService {
     private readonly prisma: PrismaService,
     private readonly vault: CryptoVaultService,
     aramex: AramexShippingProvider,
-    smsa: SmsaShippingProvider,
-    dhl: DhlShippingProvider,
-    spl: SplShippingProvider,
-    redbox: RedboxShippingProvider,
   ) {
     this.carrierAdapters = new Map<string, BaseCarrierShippingAdapter>([
       [aramex.providerKey, aramex],
-      [smsa.providerKey, smsa],
-      [dhl.providerKey, dhl],
-      [spl.providerKey, spl],
-      [redbox.providerKey, redbox],
     ]);
   }
 
@@ -167,13 +113,13 @@ export class ShippingConfigService {
     return adapter;
   }
 
-  private async readRaw(): Promise<{
+  private async readRaw(countryCode = 'SA'): Promise<{
     mode: ShippingPlatformMode;
     manual: ManualShippingConfig;
     carriers: StoredCarrierConfig[];
   }> {
     const setting = await this.prisma.storeSetting.findUnique({
-      where: { key: SETTING_KEY },
+      where: { key: getSettingKey(countryCode) },
       select: { value: true },
     });
 
@@ -186,23 +132,35 @@ export class ShippingConfigService {
     const mode: ShippingPlatformMode =
       raw.mode === 'carrier' || raw.mode === 'hybrid' || raw.mode === 'manual'
         ? raw.mode
-        : 'manual';
+        : countryCode.toUpperCase() === 'EG' && !setting
+          ? 'carrier'
+          : 'manual';
 
     const manual: ManualShippingConfig = {
-      enabled: raw.manual?.enabled ?? DEFAULT_MANUAL_CONFIG.enabled,
-      labelAr: raw.manual?.labelAr?.trim() || DEFAULT_MANUAL_CONFIG.labelAr,
-      labelEn: raw.manual?.labelEn?.trim() || DEFAULT_MANUAL_CONFIG.labelEn,
+      enabled:
+        raw.manual?.enabled ??
+        (countryCode.toUpperCase() === 'EG' && !setting ? false : DEFAULT_MANUAL_CONFIG.enabled),
+      labelAr:
+        raw.manual?.labelAr?.trim() ||
+        (countryCode.toUpperCase() === 'EG' ? 'شحن قياسي داخل مصر' : DEFAULT_MANUAL_CONFIG.labelAr),
+      labelEn:
+        raw.manual?.labelEn?.trim() ||
+        (countryCode.toUpperCase() === 'EG' ? 'Standard Egypt Shipping' : DEFAULT_MANUAL_CONFIG.labelEn),
       flatRate:
         typeof raw.manual?.flatRate === 'number' && Number.isFinite(raw.manual.flatRate)
           ? Math.max(0, raw.manual.flatRate)
-          : DEFAULT_MANUAL_CONFIG.flatRate,
+          : countryCode.toUpperCase() === 'EG' && !setting
+            ? 0
+            : DEFAULT_MANUAL_CONFIG.flatRate,
       freeShippingThreshold:
         raw.manual?.freeShippingThreshold === null
           ? null
           : typeof raw.manual?.freeShippingThreshold === 'number' &&
               Number.isFinite(raw.manual.freeShippingThreshold)
             ? Math.max(0, raw.manual.freeShippingThreshold)
-            : DEFAULT_MANUAL_CONFIG.freeShippingThreshold,
+            : countryCode.toUpperCase() === 'EG' && !setting
+              ? null
+              : DEFAULT_MANUAL_CONFIG.freeShippingThreshold,
       estimatedDaysMin:
         typeof raw.manual?.estimatedDaysMin === 'number'
           ? Math.max(0, Math.floor(raw.manual.estimatedDaysMin))
@@ -235,14 +193,18 @@ export class ShippingConfigService {
         flatRate:
           typeof saved?.flatRate === 'number' && Number.isFinite(saved.flatRate)
             ? Math.max(0, saved.flatRate)
-            : def.flatRate,
+            : countryCode.toUpperCase() === 'EG' && !setting
+              ? 0
+              : def.flatRate,
         freeShippingThreshold:
           saved?.freeShippingThreshold === null
             ? null
             : typeof saved?.freeShippingThreshold === 'number' &&
                 Number.isFinite(saved.freeShippingThreshold)
               ? Math.max(0, saved.freeShippingThreshold)
-              : def.freeShippingThreshold,
+              : countryCode.toUpperCase() === 'EG' && !setting
+                ? null
+                : def.freeShippingThreshold,
         estimatedDaysMin:
           typeof saved?.estimatedDaysMin === 'number'
             ? Math.max(0, Math.floor(saved.estimatedDaysMin))
@@ -257,8 +219,8 @@ export class ShippingConfigService {
     return { mode, manual, carriers };
   }
 
-  async getAdminConfig(): Promise<ShippingConfigAdmin> {
-    const raw = await this.readRaw();
+  async getAdminConfig(countryCode = 'SA'): Promise<ShippingConfigAdmin> {
+    const raw = await this.readRaw(countryCode);
     const carriers = await Promise.all(
       raw.carriers.map(async (carrier) => {
         const adapter = this.carrierAdapters.get(carrier.key);
@@ -284,30 +246,73 @@ export class ShippingConfigService {
     };
   }
 
+  async listActiveCountries() {
+    return this.prisma.country.findMany({
+      where: { isActive: true },
+      select: { code: true, nameAr: true, nameEn: true, currencyCode: true },
+      orderBy: { nameEn: 'asc' },
+    });
+  }
+
   /**
    * Public storefront endpoint:
-   * Returns ONLY enabled carriers that are connected in Live mode.
+   * Returns enabled configured carriers (both live and test mode include mode flag for storefront badge).
    */
-  async getPublicConfig(): Promise<ShippingConfigPublic> {
-    const admin = await this.getAdminConfig();
+  async getPublicConfig(countryCode = 'SA'): Promise<ShippingConfigPublic> {
+    const normalizedCountryCode = countryCode.trim().toUpperCase();
+    const country = await this.prisma.country.findUnique({
+      where: { code: normalizedCountryCode },
+      select: { isActive: true, enabledShippingProviders: true },
+    });
+    if (!country?.isActive) {
+      throw new BadRequestException(`Country "${normalizedCountryCode}" is not active`);
+    }
+    const enabledProviders = new Set(
+      Array.isArray(country.enabledShippingProviders)
+        ? (country.enabledShippingProviders as string[]).map((key) => key.toLowerCase())
+        : [],
+    );
+
+    const admin = await this.getAdminConfig(countryCode);
+    const carriers =
+      admin.mode === 'manual'
+        ? []
+        : admin.carriers
+            .filter(
+              (c) =>
+                c.enabled &&
+                enabledProviders.has(c.key.toLowerCase()) &&
+                c.configuredOnBackend &&
+                (c.mode === 'live' || c.mode === 'test') &&
+                c.validationStatus !== 'INVALID',
+            )
+            .map(
+              ({
+                configuredOnBackend: _c,
+                maskedKeyHints: _m,
+                validationStatus: _vs,
+                validationMessage: _vm,
+                validatedAt: _va,
+                ...pub
+              }) => pub,
+            );
+
+    // When no carrier is enabled/configured, keep store courier ("مندوب المتجر") available as default fallback.
+    const manualFallbackActive =
+      carriers.length === 0 &&
+      enabledProviders.has('manual') &&
+      (normalizedCountryCode === 'SA' || admin.manual.enabled);
+    const manual = {
+      ...admin.manual,
+      enabled:
+        manualFallbackActive ||
+        (enabledProviders.has('manual') && admin.manual.enabled),
+    };
+
     return {
-      mode: admin.mode,
-      manual: admin.manual,
-      carriers:
-        admin.mode === 'manual'
-          ? []
-          : admin.carriers
-              .filter((c) => c.enabled && c.mode === 'live' && c.configuredOnBackend)
-              .map(
-                ({
-                  configuredOnBackend: _c,
-                  maskedKeyHints: _m,
-                  validationStatus: _vs,
-                  validationMessage: _vm,
-                  validatedAt: _va,
-                  ...pub
-                }) => pub,
-              ),
+      mode: manualFallbackActive && admin.mode === 'carrier' ? 'manual' : admin.mode,
+      manual,
+      carriers,
     };
   }
 
@@ -326,8 +331,18 @@ export class ShippingConfigService {
       nameAr?: string;
       nameEn?: string;
     }>;
-  }): Promise<ShippingConfigAdmin> {
-    const current = await this.readRaw();
+  }, countryCode = 'SA'): Promise<ShippingConfigAdmin> {
+    const normalizedCountryCode = countryCode.trim().toUpperCase();
+    const country = await this.prisma.country.findUnique({
+      where: { code: normalizedCountryCode },
+      select: { code: true, isActive: true },
+    });
+    if (!country?.isActive) {
+      throw new BadRequestException(`Country "${normalizedCountryCode}" is not active`);
+    }
+
+    const settingKey = getSettingKey(normalizedCountryCode);
+    const current = await this.readRaw(normalizedCountryCode);
     const allowedKeys = new Set<string>(DEFAULT_CARRIERS.map((c) => c.key));
 
     const nextMode: ShippingPlatformMode = input.mode ?? current.mode;
@@ -398,30 +413,48 @@ export class ShippingConfigService {
       if (firstEnabled) firstEnabled.isDefault = true;
     }
 
-    await this.prisma.storeSetting.upsert({
-      where: { key: SETTING_KEY },
-      update: {
-        value: {
-          mode: nextMode,
-          manual: nextManual,
-          carriers: nextCarriers,
-        } as unknown as Prisma.InputJsonValue,
-        isPublic: false,
-        description: 'Shipping mode, manual settings, and multi-carrier configuration (non-secret)',
-      },
-      create: {
-        key: SETTING_KEY,
-        value: {
-          mode: nextMode,
-          manual: nextManual,
-          carriers: nextCarriers,
-        } as unknown as Prisma.InputJsonValue,
-        isPublic: false,
-        description: 'Shipping mode, manual settings, and multi-carrier configuration (non-secret)',
-      },
-    });
+    const enabledCarriers = nextMode === 'manual' ? [] : nextCarriers.filter((carrier) => carrier.enabled);
+    const enabledShippingProviders: string[] = enabledCarriers.map((carrier) => carrier.key);
+    if (
+      nextMode === 'manual' ||
+      nextManual.enabled ||
+      (normalizedCountryCode === 'SA' && enabledCarriers.length === 0)
+    ) {
+      enabledShippingProviders.push('manual');
+    }
 
-    return this.getAdminConfig();
+    await this.prisma.$transaction([
+      this.prisma.storeSetting.upsert({
+        where: { key: settingKey },
+        update: {
+          value: {
+            mode: nextMode,
+            manual: nextManual,
+            carriers: nextCarriers,
+          } as unknown as Prisma.InputJsonValue,
+          isPublic: false,
+          description: 'Shipping mode, manual settings, and multi-carrier configuration (non-secret)',
+        },
+        create: {
+          key: settingKey,
+          value: {
+            mode: nextMode,
+            manual: nextManual,
+            carriers: nextCarriers,
+          } as unknown as Prisma.InputJsonValue,
+          isPublic: false,
+          description: 'Shipping mode, manual settings, and multi-carrier configuration (non-secret)',
+        },
+      }),
+      this.prisma.country.update({
+        where: { code: normalizedCountryCode },
+        data: {
+          enabledShippingProviders: enabledShippingProviders as Prisma.InputJsonValue,
+        },
+      }),
+    ]);
+
+    return this.getAdminConfig(normalizedCountryCode);
   }
 
   async saveCarrierCredentials(
@@ -459,7 +492,7 @@ export class ShippingConfigService {
     if (!stored && !envConfigured) {
       const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
         validationStatus: 'INVALID',
-        validationMessage: 'No credentials configured in encrypted vault or .env',
+        validationMessage: 'No credentials configured in encrypted vault or environment',
         maskedKeyHints: {},
       });
       return {
@@ -472,8 +505,10 @@ export class ShippingConfigService {
 
     const maskedKeyHints = stored ? this.vault.maskCredentialsMap(stored) : carrier.maskedKeyHints;
     const requiredKeys = adapter.metadata.requiredEnvKeys;
+    const minFields =
+      carrier.mode === 'test' ? 1 : Math.min(2, requiredKeys.length);
     const hasEnoughVaultFields =
-      stored && Object.keys(stored).length >= Math.min(2, requiredKeys.length);
+      stored && Object.values(stored).filter((v) => String(v ?? '').trim().length > 0).length >= minFields;
 
     if (!envConfigured && !hasEnoughVaultFields) {
       const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
@@ -491,7 +526,10 @@ export class ShippingConfigService {
 
     const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
       validationStatus: 'VALID',
-      validationMessage: `${adapter.metadata.nameEn} credentials verified for ${carrier.mode} mode`,
+      validationMessage:
+        carrier.mode === 'test'
+          ? `${adapter.metadata.nameEn} test/sandbox credentials verified and ready for testing`
+          : `${adapter.metadata.nameEn} credentials verified for live mode`,
       maskedKeyHints,
     });
 

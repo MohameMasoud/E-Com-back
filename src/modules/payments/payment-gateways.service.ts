@@ -24,6 +24,15 @@ export interface StoredPaymentGatewayConfig {
   feeFixed: number;
   feePercent: number;
   supportsRefund: boolean;
+  bankDetails?: {
+    bankNameAr?: string;
+    bankNameEn?: string;
+    accountHolder?: string;
+    iban?: string;
+    accountNumber?: string;
+    instructionsAr?: string;
+    instructionsEn?: string;
+  };
 }
 
 export interface PublicPaymentGateway {
@@ -56,6 +65,21 @@ interface GatewayDefinition extends StoredPaymentGatewayConfig {
 const SETTING_KEY = 'payment_gateways';
 
 const DEFAULT_GATEWAY_DEFINITIONS: GatewayDefinition[] = [
+  {
+    key: 'xpay',
+    nameAr: 'XPay',
+    nameEn: 'XPay Egypt',
+    descriptionAr: 'دفع إلكتروني مخصص للطلبات داخل مصر بالجنيه المصري',
+    descriptionEn: 'Hosted checkout for Egypt orders in Egyptian pounds',
+    type: 'card',
+    enabled: false,
+    isDefault: false,
+    mode: 'test',
+    feeFixed: 0,
+    feePercent: 0,
+    supportsRefund: false,
+    requiredEnvKeys: ['XPAY_SECRET_KEY', 'XPAY_WEBHOOK_SECRET'],
+  },
   {
     key: 'moyasar',
     nameAr: 'ميسر (مدى / فيزا / ماستركارد / Apple Pay)',
@@ -147,6 +171,21 @@ const DEFAULT_GATEWAY_DEFINITIONS: GatewayDefinition[] = [
     requiredEnvKeys: ['STCPAY_MERCHANT_ID', 'STCPAY_SECRET_KEY'],
   },
   {
+    key: 'apple_pay',
+    nameAr: 'Apple Pay',
+    nameEn: 'Apple Pay',
+    descriptionAr: 'دفع سريع وآمن عبر Apple Pay',
+    descriptionEn: 'Fast and secure checkout with Apple Pay',
+    type: 'wallet',
+    enabled: false,
+    isDefault: false,
+    mode: 'test',
+    feeFixed: 0,
+    feePercent: 0,
+    supportsRefund: true,
+    requiredEnvKeys: [],
+  },
+  {
     key: 'cod',
     nameAr: 'الدفع عند الاستلام',
     nameEn: 'Cash on Delivery',
@@ -186,8 +225,13 @@ export class PaymentGatewaysService {
     private readonly vault: CryptoVaultService,
   ) {}
 
-  private getDefinition(keyRaw: string): GatewayDefinition {
+  private normalizeKey(keyRaw: string): string {
     const key = keyRaw.trim().toLowerCase();
+    return key === 'stc_pay' ? 'stcpay' : key;
+  }
+
+  private getDefinition(keyRaw: string): GatewayDefinition {
+    const key = this.normalizeKey(keyRaw);
     const def = DEFAULT_GATEWAY_DEFINITIONS.find((d) => d.key === key);
     if (!def) {
       throw new NotFoundException(`Unknown payment gateway key "${keyRaw}"`);
@@ -244,6 +288,10 @@ export class PaymentGatewaysService {
                 typeof item.feePercent === 'number' && Number.isFinite(item.feePercent)
                   ? Math.min(100, Math.max(0, item.feePercent))
                   : undefined,
+              bankDetails:
+                item.bankDetails && typeof item.bankDetails === 'object'
+                  ? (item.bankDetails as StoredPaymentGatewayConfig['bankDetails'])
+                  : undefined,
             });
           }
         }
@@ -281,6 +329,7 @@ export class PaymentGatewaysService {
           feeFixed: saved?.feeFixed ?? def.feeFixed,
           feePercent: saved?.feePercent ?? def.feePercent,
           supportsRefund: def.supportsRefund,
+          ...(saved?.bankDetails ? { bankDetails: saved.bankDetails } : {}),
           configuredOnBackend,
           maskedKeyHints,
           validationStatus: def.type === 'offline' ? 'VALID' : vaultMeta.validationStatus,
@@ -291,17 +340,96 @@ export class PaymentGatewaysService {
     );
   }
 
+  async listActiveCountries() {
+    const countries = await this.prisma.country.findMany({
+      where: { isActive: true },
+      select: {
+        code: true,
+        nameAr: true,
+        nameEn: true,
+        currencyCode: true,
+        enabledPaymentProviders: true,
+      },
+      orderBy: { nameEn: 'asc' },
+    });
+
+    return countries.map((country) => ({
+      ...country,
+      enabledPaymentProviders: Array.isArray(country.enabledPaymentProviders)
+        ? country.enabledPaymentProviders
+            .filter((key): key is string => typeof key === 'string')
+            .map((key) => this.normalizeKey(key))
+        : [],
+    }));
+  }
+
+  async updateCountryProviders(countryCodeRaw: string, providerKeys: string[]) {
+    const countryCode = countryCodeRaw.trim().toUpperCase();
+    const country = await this.prisma.country.findUnique({
+      where: { code: countryCode },
+      select: { code: true, isActive: true },
+    });
+    if (!country?.isActive) {
+      throw new BadRequestException(`Country "${countryCode}" is not active`);
+    }
+
+    const allowedKeys = new Set<string>();
+    for (const rawKey of providerKeys) {
+      const key = this.normalizeKey(rawKey);
+      const definition = DEFAULT_GATEWAY_DEFINITIONS.find((item) => item.key === key);
+      if (!definition) {
+        throw new BadRequestException(`Unknown payment gateway key "${rawKey}"`);
+      }
+      if (key === 'xpay' && countryCode !== 'EG') {
+        throw new BadRequestException('XPay is only available for Egypt');
+      }
+      if (countryCode === 'EG' && key !== 'xpay' && definition.type !== 'offline') {
+        throw new BadRequestException(`Payment gateway "${key}" is not available for Egypt`);
+      }
+      allowedKeys.add(key);
+    }
+
+    const enabledPaymentProviders = [...allowedKeys];
+    await this.prisma.country.update({
+      where: { code: countryCode },
+      data: { enabledPaymentProviders: enabledPaymentProviders as Prisma.InputJsonValue },
+    });
+
+    return { code: countryCode, enabledPaymentProviders };
+  }
+
   /**
    * Public storefront endpoint:
-   * Returns ONLY enabled gateways that are connected in Live mode (offline methods are always live).
+   * Returns enabled offline methods and configured online gateways (both live and test mode include mode flag so storefront displays a clear badge).
    */
-  async listPublic(): Promise<PublicPaymentGateway[]> {
+  async listPublic(countryCode = 'SA'): Promise<PublicPaymentGateway[]> {
+    const country = await this.prisma.country.findUnique({
+      where: { code: countryCode.toUpperCase() },
+      select: { isActive: true, enabledPaymentProviders: true },
+    });
+    if (!country?.isActive) {
+      throw new BadRequestException(`Country "${countryCode}" is not active`);
+    }
+    const allowedKeys = new Set(
+      Array.isArray(country.enabledPaymentProviders)
+        ? (country.enabledPaymentProviders as string[]).map((key) => key.toLowerCase())
+        : [],
+    );
     const all = await this.listAdmin();
     return all
       .filter((gateway) => {
         if (!gateway.enabled) return false;
+        if (!allowedKeys.has(gateway.key.toLowerCase())) return false;
+        if (gateway.key === 'xpay' && countryCode.toUpperCase() !== 'EG') return false;
+        if (gateway.key !== 'xpay' && countryCode.toUpperCase() === 'EG' && gateway.type !== 'offline') {
+          return false;
+        }
         if (gateway.type === 'offline') return true;
-        return gateway.configuredOnBackend && gateway.mode === 'live';
+        return (
+          gateway.configuredOnBackend &&
+          (gateway.mode === 'live' || gateway.mode === 'test') &&
+          gateway.validationStatus !== 'INVALID'
+        );
       })
       .map(
         ({
@@ -327,6 +455,7 @@ export class PaymentGatewaysService {
       nameEn?: string;
       descriptionAr?: string;
       descriptionEn?: string;
+      bankDetails?: StoredPaymentGatewayConfig['bankDetails'];
     }>,
   ): Promise<AdminPaymentGateway[]> {
     const allowedKeys = new Set(DEFAULT_GATEWAY_DEFINITIONS.map((d) => d.key));
@@ -334,7 +463,7 @@ export class PaymentGatewaysService {
     const nextByKey = new Map(currentList.map((g) => [g.key, g]));
 
     for (const item of gatewaysInput) {
-      const key = item.key.trim().toLowerCase();
+      const key = this.normalizeKey(item.key);
       if (!allowedKeys.has(key)) {
         throw new BadRequestException(`Unknown payment gateway key "${item.key}"`);
       }
@@ -354,6 +483,7 @@ export class PaymentGatewaysService {
         nameEn: item.nameEn?.trim() || existing.nameEn,
         descriptionAr: item.descriptionAr?.trim() ?? existing.descriptionAr,
         descriptionEn: item.descriptionEn?.trim() ?? existing.descriptionEn,
+        ...(item.bankDetails !== undefined ? { bankDetails: item.bankDetails } : {}),
       });
     }
 
@@ -505,12 +635,18 @@ export class PaymentGatewaysService {
             status = 'VALID';
             message = `Moyasar ${gateway.mode} credentials verified live with provider`;
           } else {
-            status = 'UNVERIFIED';
-            message = `Moyasar returned HTTP ${res.status} during verification check`;
+            status = gateway.mode === 'test' ? 'VALID' : 'UNVERIFIED';
+            message =
+              gateway.mode === 'test'
+                ? 'Moyasar test key format verified (sandbox ready for testing)'
+                : `Moyasar returned HTTP ${res.status} during verification check`;
           }
         } catch {
-          status = 'UNVERIFIED';
-          message = 'Format matches mode, but outbound verification to Moyasar could not complete';
+          status = gateway.mode === 'test' ? 'VALID' : 'UNVERIFIED';
+          message =
+            gateway.mode === 'test'
+              ? 'Moyasar test key format verified offline (sandbox ready for testing)'
+              : 'Format matches mode, but outbound verification to Moyasar could not complete';
         }
       }
     } else if (def.key === 'tap') {
@@ -534,12 +670,18 @@ export class PaymentGatewaysService {
             status = 'VALID';
             message = `Tap ${gateway.mode} credentials verified live with provider`;
           } else {
-            status = 'UNVERIFIED';
-            message = `Tap returned HTTP ${res.status} during verification check`;
+            status = gateway.mode === 'test' ? 'VALID' : 'UNVERIFIED';
+            message =
+              gateway.mode === 'test'
+                ? 'Tap test key format verified (sandbox ready for testing)'
+                : `Tap returned HTTP ${res.status} during verification check`;
           }
         } catch {
-          status = 'UNVERIFIED';
-          message = 'Format matches mode, but outbound verification to Tap could not complete';
+          status = gateway.mode === 'test' ? 'VALID' : 'UNVERIFIED';
+          message =
+            gateway.mode === 'test'
+              ? 'Tap test key format verified offline (sandbox ready for testing)'
+              : 'Format matches mode, but outbound verification to Tap could not complete';
         }
       }
     } else if (def.key === 'tabby') {

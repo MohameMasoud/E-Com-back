@@ -1,21 +1,32 @@
 import {
   ConflictException,
   Injectable,
+  NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { JwtService } from '@nestjs/jwt';
+import type { Prisma } from '@prisma/client';
 import { randomBytes } from 'crypto';
 import type { AppEnv } from '../../config/env.validation';
 import { PrismaService } from '../../database/prisma.service';
 import { hashPassword, hashToken, verifyPassword } from '../../common/utils/password.util';
 import type { AuthPrincipal } from '../../common/auth/auth-principal.interface';
 import type { LoginDto, OtpSendDto, OtpVerifyDto, RegisterCustomerDto } from './dto/auth.dto';
-import { OtpService } from './otp.service';
+import { OtpService, type OtpChannel } from './otp.service';
 
 const ACCESS_EXPIRES_IN = '15m';
 export const CUSTOMER_REFRESH_TTL_MS = 90 * 24 * 60 * 60 * 1000; // 90 days
 export const ADMIN_REFRESH_TTL_MS = 14 * 24 * 60 * 60 * 1000; // 14 days
+const ADMIN_SECURITY_SETTING_KEY = 'admin_security_settings';
+
+export interface AdminSecuritySettings {
+  twoFactorEnabled: boolean;
+  defaultChannel: OtpChannel;
+  otpRequiredOnEveryLogin: boolean;
+  adminEmail: string;
+  adminPhone: string | null;
+}
 
 const CUSTOMER_PUBLIC_SELECT = {
   id: true,
@@ -27,7 +38,48 @@ const CUSTOMER_PUBLIC_SELECT = {
   emailVerified: true,
   phoneVerified: true,
   createdAt: true,
-} as const;
+  addresses: {
+    orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+    take: 5,
+  },
+} satisfies Prisma.CustomerSelect;
+
+type CustomerWithAddresses = {
+  id: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  phone: string | null;
+  status: string;
+  emailVerified: boolean;
+  phoneVerified: boolean;
+  createdAt: Date;
+  addresses?: Array<{
+    city?: string | null;
+    street?: string | null;
+    isDefault?: boolean;
+  }>;
+};
+
+function formatCustomerProfile(customer: CustomerWithAddresses, fallbackCity = '', fallbackAddress = '') {
+  const primaryAddress =
+    customer.addresses?.find((a) => a.isDefault) ?? customer.addresses?.[0];
+  return {
+    id: customer.id,
+    email: customer.email,
+    firstName: customer.firstName,
+    lastName: customer.lastName,
+    fullName: `${customer.firstName} ${customer.lastName}`.trim(),
+    phone: customer.phone,
+    city: primaryAddress?.city ?? fallbackCity,
+    address: primaryAddress?.street ?? fallbackAddress,
+    addresses: customer.addresses ?? [],
+    status: customer.status,
+    emailVerified: customer.emailVerified,
+    phoneVerified: customer.phoneVerified,
+    createdAt: customer.createdAt,
+  };
+}
 
 @Injectable()
 export class AuthService {
@@ -38,6 +90,132 @@ export class AuthService {
     private readonly otpService: OtpService,
   ) {}
 
+  private async readStoredSecuritySettings(): Promise<{
+    hasRecord: boolean;
+    twoFactorEnabled: boolean;
+    defaultChannel: OtpChannel;
+    otpRequiredOnEveryLogin: boolean;
+  }> {
+    const setting = await this.prisma.storeSetting.findUnique({
+      where: { key: ADMIN_SECURITY_SETTING_KEY },
+      select: { value: true },
+    });
+    const envVal = this.config.get('ADMIN_2FA_ENABLED', { infer: true }).trim().toLowerCase();
+    const envDefault = envVal === 'false' ? false : true;
+
+    if (!setting || !setting.value || typeof setting.value !== 'object') {
+      return {
+        hasRecord: false,
+        twoFactorEnabled: envDefault,
+        defaultChannel: 'email',
+        otpRequiredOnEveryLogin: envDefault,
+      };
+    }
+
+    const raw = setting.value as Record<string, unknown>;
+    const twoFactorEnabled =
+      typeof raw.twoFactorEnabled === 'boolean' ? raw.twoFactorEnabled : envDefault;
+    const defaultChannel: OtpChannel = raw.defaultChannel === 'sms' ? 'sms' : 'email';
+    const otpRequiredOnEveryLogin =
+      typeof raw.otpRequiredOnEveryLogin === 'boolean'
+        ? raw.otpRequiredOnEveryLogin
+        : twoFactorEnabled;
+
+    return {
+      hasRecord: true,
+      twoFactorEnabled,
+      defaultChannel,
+      otpRequiredOnEveryLogin,
+    };
+  }
+
+  async getAdminSecuritySettings(adminId: string): Promise<AdminSecuritySettings> {
+    const [stored, admin] = await Promise.all([
+      this.readStoredSecuritySettings(),
+      this.prisma.adminUser.findUnique({
+        where: { id: adminId },
+        select: {
+          email: true,
+          phone: true,
+          twoFactorEnabled: true,
+          twoFactorChannel: true,
+        },
+      }),
+    ]);
+    if (!admin) {
+      throw new NotFoundException('Admin account not found');
+    }
+
+    return {
+      twoFactorEnabled: stored.hasRecord ? stored.twoFactorEnabled : admin.twoFactorEnabled || stored.twoFactorEnabled,
+      defaultChannel:
+        admin.twoFactorChannel === 'sms' || stored.defaultChannel === 'sms' ? 'sms' : 'email',
+      otpRequiredOnEveryLogin: stored.otpRequiredOnEveryLogin,
+      adminEmail: admin.email,
+      adminPhone: admin.phone ?? null,
+    };
+  }
+
+  async updateAdminSecuritySettings(
+    adminId: string,
+    input: {
+      twoFactorEnabled?: boolean;
+      defaultChannel?: OtpChannel;
+      otpRequiredOnEveryLogin?: boolean;
+      adminPhone?: string | null;
+    },
+  ): Promise<AdminSecuritySettings> {
+    const current = await this.getAdminSecuritySettings(adminId);
+    const nextTwoFactorEnabled = input.twoFactorEnabled ?? current.twoFactorEnabled;
+    const nextChannel: OtpChannel = input.defaultChannel ?? current.defaultChannel;
+    const nextOtpEveryLogin =
+      input.otpRequiredOnEveryLogin ??
+      (input.twoFactorEnabled !== undefined ? input.twoFactorEnabled : current.otpRequiredOnEveryLogin);
+    const nextPhone =
+      input.adminPhone !== undefined
+        ? input.adminPhone?.trim() || null
+        : current.adminPhone;
+
+    if (nextChannel === 'sms' && nextTwoFactorEnabled && !nextPhone) {
+      throw new ConflictException('يرجى إدخال رقم جوال سعودي لتفعيل التحقق عبر SMS');
+    }
+
+    await this.prisma.$transaction([
+      this.prisma.storeSetting.upsert({
+        where: { key: ADMIN_SECURITY_SETTING_KEY },
+        update: {
+          value: {
+            twoFactorEnabled: nextTwoFactorEnabled,
+            defaultChannel: nextChannel,
+            otpRequiredOnEveryLogin: nextOtpEveryLogin,
+          } as unknown as Prisma.InputJsonValue,
+          isPublic: false,
+          description: 'Admin 2FA & OTP security configuration',
+        },
+        create: {
+          key: ADMIN_SECURITY_SETTING_KEY,
+          value: {
+            twoFactorEnabled: nextTwoFactorEnabled,
+            defaultChannel: nextChannel,
+            otpRequiredOnEveryLogin: nextOtpEveryLogin,
+          } as unknown as Prisma.InputJsonValue,
+          isPublic: false,
+          description: 'Admin 2FA & OTP security configuration',
+        },
+      }),
+      this.prisma.adminUser.update({
+        where: { id: adminId },
+        data: {
+          twoFactorEnabled: nextTwoFactorEnabled,
+          twoFactorChannel: nextChannel,
+          ...(input.adminPhone !== undefined ? { phone: nextPhone } : {}),
+        },
+      }),
+    ]);
+
+    return this.getAdminSecuritySettings(adminId);
+  }
+
   async registerCustomer(dto: RegisterCustomerDto) {
     const email = dto.email.trim().toLowerCase();
     const existing = await this.prisma.customer.findUnique({ where: { email } });
@@ -45,17 +223,40 @@ export class AuthService {
       throw new ConflictException('Email address is already registered');
     }
 
+    const fullParts = (dto.fullName ?? '').trim().split(/\s+/).filter(Boolean);
+    const firstName = dto.firstName?.trim() || fullParts[0] || email.split('@')[0] || 'عميل';
+    const lastName = dto.lastName?.trim() || fullParts.slice(1).join(' ');
+    const phone = dto.phone?.trim() || null;
+    const city = dto.city?.trim() || '';
+    const address = dto.address?.trim() || '';
+
     const passwordHash = await hashPassword(dto.password);
     const customer = await this.prisma.customer.create({
       data: {
         email,
-        phone: dto.phone?.trim() ?? null,
-        firstName: dto.firstName.trim(),
-        lastName: dto.lastName.trim(),
+        phone,
+        firstName,
+        lastName,
         passwordHash,
+        ...(city || address
+          ? {
+              addresses: {
+                create: {
+                  countryCode: 'SA',
+                  recipient: `${firstName} ${lastName}`.trim(),
+                  phone: phone ?? '0500000000',
+                  city: city || 'الرياض',
+                  street: address || '—',
+                  isDefault: true,
+                },
+              },
+            }
+          : {}),
       },
       select: CUSTOMER_PUBLIC_SELECT,
     });
+
+    const safeCustomer = formatCustomerProfile(customer, city, address);
 
     const principal: AuthPrincipal = {
       sub: customer.id,
@@ -66,12 +267,15 @@ export class AuthService {
     };
     const tokens = await this.issueTokens(principal, { customerId: customer.id });
 
-    return { user: customer, customer, ...tokens };
+    return { user: safeCustomer, customer: safeCustomer, ...tokens };
   }
 
   async loginCustomer(dto: LoginDto) {
     const email = dto.email.trim().toLowerCase();
-    const customer = await this.prisma.customer.findUnique({ where: { email } });
+    const customer = await this.prisma.customer.findUnique({
+      where: { email },
+      include: { addresses: { orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }], take: 1 } },
+    });
     if (!customer || customer.status !== 'ACTIVE') {
       throw new UnauthorizedException('Invalid email or password');
     }
@@ -90,16 +294,7 @@ export class AuthService {
     };
     const tokens = await this.issueTokens(principal, { customerId: customer.id });
 
-    const safeCustomer = {
-      id: customer.id,
-      email: customer.email,
-      firstName: customer.firstName,
-      lastName: customer.lastName,
-      phone: customer.phone,
-      status: customer.status,
-      emailVerified: customer.emailVerified,
-      phoneVerified: customer.phoneVerified,
-    };
+    const safeCustomer = formatCustomerProfile(customer);
 
     return { user: safeCustomer, customer: safeCustomer, ...tokens };
   }
@@ -191,7 +386,7 @@ export class AuthService {
     return {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
-      customer,
+      customer: formatCustomerProfile(customer),
     };
   }
 
@@ -223,12 +418,16 @@ export class AuthService {
       throw new UnauthorizedException('Invalid credentials');
     }
 
-    const global2fa =
-      this.config.get('ADMIN_2FA_ENABLED', { infer: true }).trim().toLowerCase() === 'true';
+    const security = await this.readStoredSecuritySettings();
+    const shouldRequireOtp = security.hasRecord
+      ? security.twoFactorEnabled || security.otpRequiredOnEveryLogin
+      : admin.twoFactorEnabled || security.twoFactorEnabled;
 
-    if (admin.twoFactorEnabled || global2fa) {
-      const channel: 'sms' | 'email' =
-        admin.twoFactorChannel === 'sms' && admin.phone ? 'sms' : 'email';
+    if (shouldRequireOtp) {
+      const preferredChannel: OtpChannel =
+        security.hasRecord ? security.defaultChannel : admin.twoFactorChannel === 'sms' ? 'sms' : 'email';
+      const channel: OtpChannel =
+        preferredChannel === 'sms' && admin.phone ? 'sms' : 'email';
       const identifier = channel === 'sms' ? admin.phone! : admin.email;
       const challenge = await this.otpService.sendChallenge({
         actorType: 'ADMIN',
@@ -242,6 +441,7 @@ export class AuthService {
         channel: challenge.channel,
         maskedDestination: challenge.maskedDestination,
         resendAfterSeconds: challenge.resendAfterSeconds,
+        ...(challenge.devPreviewCode ? { devPreviewCode: challenge.devPreviewCode } : {}),
       };
     }
 
@@ -386,7 +586,7 @@ export class AuthService {
     return {
       accessToken: tokens.accessToken,
       refreshToken: tokens.refreshToken,
-      customer,
+      customer: formatCustomerProfile(customer),
     };
   }
 

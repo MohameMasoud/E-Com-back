@@ -36,7 +36,10 @@ class SafeImageUrlConstraint implements ValidatorConstraintInterface {
     if (typeof value !== 'string') return false;
     const trimmed = value.trim();
     if (!trimmed) return false;
-    if (trimmed.startsWith('/uploads/') && !trimmed.includes('..')) {
+    if (
+      (trimmed.startsWith('/uploads/') || trimmed.startsWith('/src/assets/')) &&
+      !trimmed.includes('..')
+    ) {
       return true;
     }
     try {
@@ -48,7 +51,7 @@ class SafeImageUrlConstraint implements ValidatorConstraintInterface {
   }
 
   defaultMessage(): string {
-    return 'Each imageUrl must be a valid http(s) URL or /uploads/ path';
+    return 'Each imageUrl must be a valid http(s) URL, /uploads/, or /src/assets/ path';
   }
 }
 
@@ -69,10 +72,12 @@ class PositiveMoneyConstraint implements ValidatorConstraintInterface {
 class SalePriceLessThanRegularConstraint implements ValidatorConstraintInterface {
   validate(value: unknown, args: ValidationArguments): boolean {
     if (value === undefined || value === null || value === '') return true;
-    const obj = args.object as { regularPrice?: string };
-    if (!obj.regularPrice) return true;
+    const obj = args.object as { regularPrice?: string; regularPriceEgp?: string };
+    const regularValue =
+      args.property === 'salePriceEgp' ? obj.regularPriceEgp : obj.regularPrice;
+    if (!regularValue) return true;
     const sale = Number(value);
-    const regular = Number(obj.regularPrice);
+    const regular = Number(regularValue);
     if (!Number.isFinite(sale) || !Number.isFinite(regular)) return false;
     return sale >= 0 && sale < regular;
   }
@@ -107,10 +112,27 @@ export class CreateProductDto {
   @Validate(SalePriceLessThanRegularConstraint)
   salePrice?: string | null;
 
+  @ApiPropertyOptional({ example: '1250.00', description: 'Egyptian-pound price for Egypt storefront orders' })
+  @IsOptional()
+  @Transform(toMoneyString)
+  @IsString()
+  @Matches(DECIMAL_MONEY)
+  @Validate(PositiveMoneyConstraint)
+  regularPriceEgp?: string;
+
+  @ApiPropertyOptional({ example: '1099.00', description: 'Egyptian-pound sale price' })
+  @IsOptional()
+  @Transform(toMoneyString)
+  @IsString()
+  @Matches(DECIMAL_MONEY)
+  @Validate(SalePriceLessThanRegularConstraint)
+  salePriceEgp?: string | null;
+
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(0) initialStock?: number;
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(0) weightGrams?: number;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() hasVariants?: boolean;
   @ApiPropertyOptional() @IsOptional() @IsBoolean() trackInventory?: boolean;
+  @ApiPropertyOptional({ default: true }) @IsOptional() @IsBoolean() requiresShipping?: boolean;
   @ApiPropertyOptional({ enum: ProductStatus }) @IsOptional() @IsEnum(ProductStatus) status?: ProductStatus;
   @ApiPropertyOptional({ type: [String] }) @IsOptional() @IsArray() @IsUUID('all', { each: true }) categoryIds?: string[];
 
@@ -162,8 +184,25 @@ export class UpdateProductDto {
   @Validate(SalePriceLessThanRegularConstraint)
   salePrice?: string | null;
 
+  @ApiPropertyOptional()
+  @IsOptional()
+  @Transform(toMoneyString)
+  @IsString()
+  @Matches(DECIMAL_MONEY)
+  @Validate(PositiveMoneyConstraint)
+  regularPriceEgp?: string | null;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @Transform(toMoneyString)
+  @IsString()
+  @Matches(DECIMAL_MONEY)
+  @Validate(SalePriceLessThanRegularConstraint)
+  salePriceEgp?: string | null;
+
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(0) initialStock?: number;
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(0) weightGrams?: number;
+  @ApiPropertyOptional({ default: true }) @IsOptional() @IsBoolean() requiresShipping?: boolean;
   @ApiPropertyOptional({ enum: ProductStatus }) @IsOptional() @IsEnum(ProductStatus) status?: ProductStatus;
   @ApiPropertyOptional({ type: [String] }) @IsOptional() @IsArray() @IsUUID('all', { each: true }) categoryIds?: string[];
 

@@ -4,8 +4,9 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { OrderStatus, Prisma } from '@prisma/client';
+import { OrderStatus, PaymentStatus, Prisma, ShippingStatus } from '@prisma/client';
 import { randomBytes } from 'crypto';
+import { createHash } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { CartService } from '../cart/cart.service';
@@ -13,10 +14,107 @@ import { PaymentGatewaysService } from '../payments/payment-gateways.service';
 import { ShippingConfigService } from '../shipping/shipping-config.service';
 import { CouponsService } from '../coupons/coupons.service';
 
+export const ORDER_LIFECYCLE_STATUSES = [
+  'PENDING',
+  'UNDER_REVIEW',
+  'PAID_CONFIRMED',
+  'CONFIRMED',
+  'PROCESSING',
+  'READY_FOR_SHIPMENT',
+  'SHIPPED',
+  'IN_TRANSIT',
+  'OUT_FOR_DELIVERY',
+  'DELIVERED',
+  'COMPLETED',
+  'RETURNED',
+  'CANCELLED',
+] as const;
+
+export type OrderLifecycleStatus = (typeof ORDER_LIFECYCLE_STATUSES)[number];
+
+interface LifecycleTarget {
+  orderStatus: OrderStatus;
+  paymentStatus?: PaymentStatus;
+  shippingStatus?: ShippingStatus;
+  defaultNoteAr: string;
+}
+
+const LIFECYCLE_STAGE_MAP: Record<OrderLifecycleStatus, LifecycleTarget> = {
+  PENDING: { orderStatus: 'PENDING', defaultNoteAr: 'تم استلام الطلب' },
+  UNDER_REVIEW: { orderStatus: 'PENDING', defaultNoteAr: 'الطلب تحت المراجعة' },
+  PAID_CONFIRMED: {
+    orderStatus: 'CONFIRMED',
+    paymentStatus: 'PAID',
+    defaultNoteAr: 'تم الدفع وتأكيد الطلب',
+  },
+  CONFIRMED: { orderStatus: 'CONFIRMED', defaultNoteAr: 'تم تأكيد الطلب' },
+  PROCESSING: { orderStatus: 'PROCESSING', defaultNoteAr: 'الطلب قيد التجهيز' },
+  READY_FOR_SHIPMENT: {
+    orderStatus: 'PROCESSING',
+    shippingStatus: 'READY_FOR_SHIPMENT',
+    defaultNoteAr: 'الطلب جاهز للشحن',
+  },
+  SHIPPED: {
+    orderStatus: 'PROCESSING',
+    shippingStatus: 'SHIPPED',
+    defaultNoteAr: 'تم تسليم الطلب لشركة الشحن',
+  },
+  IN_TRANSIT: {
+    orderStatus: 'PROCESSING',
+    shippingStatus: 'IN_TRANSIT',
+    defaultNoteAr: 'الشحنة في الطريق للعميل',
+  },
+  OUT_FOR_DELIVERY: {
+    orderStatus: 'PROCESSING',
+    shippingStatus: 'OUT_FOR_DELIVERY',
+    defaultNoteAr: 'الشحنة خرجت مع المندوب',
+  },
+  DELIVERED: {
+    orderStatus: 'COMPLETED',
+    shippingStatus: 'DELIVERED',
+    defaultNoteAr: 'تم التسليم للعميل',
+  },
+  COMPLETED: {
+    orderStatus: 'COMPLETED',
+    shippingStatus: 'DELIVERED',
+    defaultNoteAr: 'مكتمل',
+  },
+  RETURNED: {
+    orderStatus: 'RETURNED',
+    shippingStatus: 'RETURNED',
+    defaultNoteAr: 'مرتجع',
+  },
+  CANCELLED: { orderStatus: 'CANCELLED', defaultNoteAr: 'ملغى' },
+};
+
+export function resolveOrderDisplayStatus(order: {
+  orderStatus: OrderStatus;
+  shippingStatus: ShippingStatus;
+  shippingAddressSnap?: unknown;
+}): OrderLifecycleStatus {
+  const snap =
+    order.shippingAddressSnap && typeof order.shippingAddressSnap === 'object'
+      ? (order.shippingAddressSnap as Record<string, unknown>)
+      : {};
+  const saved = typeof snap.stageStatus === 'string' ? snap.stageStatus : null;
+  if (saved && (ORDER_LIFECYCLE_STATUSES as readonly string[]).includes(saved)) {
+    return saved as OrderLifecycleStatus;
+  }
+  if (order.orderStatus === 'CANCELLED') return 'CANCELLED';
+  if (order.orderStatus === 'RETURNED' || order.shippingStatus === 'RETURNED') return 'RETURNED';
+  if (order.shippingStatus === 'OUT_FOR_DELIVERY') return 'OUT_FOR_DELIVERY';
+  if (order.shippingStatus === 'SHIPPED' || order.shippingStatus === 'IN_TRANSIT') return 'SHIPPED';
+  if (order.shippingStatus === 'DELIVERED') {
+    return order.orderStatus === 'COMPLETED' ? 'COMPLETED' : 'DELIVERED';
+  }
+  if (order.orderStatus === 'CONFIRMED') return 'PAID_CONFIRMED';
+  return order.orderStatus;
+}
+
 const ALLOWED_ORDER_TRANSITIONS: Record<OrderStatus, OrderStatus[]> = {
-  PENDING: ['CONFIRMED', 'PROCESSING', 'CANCELLED'],
-  CONFIRMED: ['PROCESSING', 'COMPLETED', 'CANCELLED'],
-  PROCESSING: ['COMPLETED', 'CANCELLED'],
+  PENDING: ['CONFIRMED', 'PROCESSING', 'COMPLETED', 'CANCELLED'],
+  CONFIRMED: ['PROCESSING', 'COMPLETED', 'CANCELLED', 'RETURNED'],
+  PROCESSING: ['COMPLETED', 'CANCELLED', 'RETURNED'],
   COMPLETED: ['RETURNED'],
   CANCELLED: [],
   RETURNED: [],
@@ -31,13 +129,14 @@ export interface CreateDirectOrderInput {
   city: string;
   address: string;
   paymentMethodKey: string;
-  shippingMode: 'manual' | 'carrier';
+  shippingMode: 'manual' | 'carrier' | 'none';
   carrierKey?: string;
   promoCode?: string;
   customerNote?: string;
   bankTransferReceipt?: string;
   items: Array<{ sku: string; qty: number }>;
   customerId?: string | null;
+  countryCode?: 'SA' | 'EG';
 }
 
 @Injectable()
@@ -78,18 +177,36 @@ export class OrdersService {
       throw new NotFoundException(`Product SKU(s) not found or unavailable: ${missing.join(', ')}`);
     }
 
-    // Tax config (defaults to SA 15% VAT inclusive)
-    const taxConfig = await this.prisma.taxConfiguration.findFirst({
-      where: { countryCode: 'SA', isDefault: true, isActive: true },
+    const countryCode = input.countryCode ?? 'SA';
+    const currencyCode = countryCode === 'EG' ? 'EGP' : 'SAR';
+    const country = await this.prisma.country.findUnique({
+      where: { code: countryCode },
+      select: { isActive: true, currencyCode: true },
     });
-    const taxRate = taxConfig?.taxRate ?? new Prisma.Decimal('0.1500');
+    if (!country?.isActive || country.currencyCode !== currencyCode) {
+      throw new BadRequestException(`Country "${countryCode}" is not available for checkout`);
+    }
+
+    const taxConfig = await this.prisma.taxConfiguration.findFirst({
+      where: { countryCode, isDefault: true, isActive: true },
+    });
+    const taxRate =
+      taxConfig?.taxRate ??
+      (countryCode === 'SA' ? new Prisma.Decimal('0.1500') : new Prisma.Decimal(0));
     const isTaxInclusive = taxConfig?.isTaxInclusive ?? true;
 
     // Server-authoritative item totals
     let subtotal = new Prisma.Decimal(0);
     const lineItems = products.map((product) => {
       const qty = qtyBySku.get(product.sku)!;
-      const unitPrice = product.salePrice ?? product.regularPrice;
+      const regularPrice = countryCode === 'EG' ? product.regularPriceEgp : product.regularPrice;
+      const salePrice = countryCode === 'EG' ? product.salePriceEgp : product.salePrice;
+      if (!regularPrice) {
+        throw new BadRequestException(
+          `Product "${product.sku}" does not have a price configured for ${currencyCode}`,
+        );
+      }
+      const unitPrice = salePrice ?? regularPrice;
       const lineTotal = unitPrice.mul(qty).toDecimalPlaces(2);
       const taxAmount = isTaxInclusive
         ? lineTotal.sub(lineTotal.div(new Prisma.Decimal(1).add(taxRate)).toDecimalPlaces(2))
@@ -125,39 +242,93 @@ export class OrdersService {
 
     const discountedSubtotal = Prisma.Decimal.max(new Prisma.Decimal(0), subtotal.sub(discountTotal));
 
-    // Validate shipping config & compute server-authoritative shipping cost
-    const shippingCfg = await this.shippingConfigService.getPublicConfig();
-    let shippingTotal = new Prisma.Decimal(0);
-    let resolvedCarrierName = shippingCfg.manual.labelEn;
+    // Server-authoritative check: does any ordered product require shipping?
+    const shippingFlagsSetting = await this.prisma.storeSetting.findUnique({
+      where: { key: 'product_shipping_flags' },
+      select: { value: true },
+    });
+    const shippingFlagsRaw =
+      shippingFlagsSetting?.value &&
+      typeof shippingFlagsSetting.value === 'object' &&
+      !Array.isArray(shippingFlagsSetting.value)
+        ? (shippingFlagsSetting.value as Record<string, unknown>)
+        : {};
+    const orderRequiresShipping = products.some((p) => shippingFlagsRaw[p.id] !== false);
 
-    if (input.shippingMode === 'carrier') {
-      const key = input.carrierKey?.trim().toLowerCase();
-      const carrier =
-        shippingCfg.carriers.find((c) => c.key === key) ??
-        shippingCfg.carriers.find((c) => c.isDefault) ??
-        shippingCfg.carriers[0];
-      if (!carrier) {
-        throw new BadRequestException('No shipping carrier is currently enabled');
-      }
-      resolvedCarrierName = carrier.nameEn;
-      const freeThreshold = carrier.freeShippingThreshold;
-      shippingTotal =
-        freeThreshold !== null && discountedSubtotal.gte(freeThreshold)
-          ? new Prisma.Decimal(0)
-          : new Prisma.Decimal(carrier.flatRate);
+    // Validate shipping config & compute server-authoritative shipping cost
+    const shippingCfg = await this.shippingConfigService.getPublicConfig(countryCode);
+    let shippingTotal = new Prisma.Decimal(0);
+    let effectiveShippingMode: 'manual' | 'carrier' | 'none' = input.shippingMode;
+    let resolvedCarrierKey: string | null = null;
+    let resolvedCarrierName = shippingCfg.manual.labelAr || shippingCfg.manual.labelEn;
+    let resolvedCity = input.city.trim();
+    let resolvedAddress = input.address.trim();
+
+    if (!orderRequiresShipping) {
+      effectiveShippingMode = 'none';
+      shippingTotal = new Prisma.Decimal(0);
+      resolvedCarrierKey = null;
+      resolvedCarrierName = 'بدون شحن (تسليم إلكتروني)';
+      if (!resolvedCity) resolvedCity = 'غير مطلوب';
+      if (!resolvedAddress) resolvedAddress = 'لا يتطلب شحن';
     } else {
-      const freeThreshold = shippingCfg.manual.freeShippingThreshold;
-      shippingTotal =
-        freeThreshold !== null && discountedSubtotal.gte(freeThreshold)
-          ? new Prisma.Decimal(0)
-          : new Prisma.Decimal(shippingCfg.manual.flatRate);
+      if (input.shippingMode === 'none') {
+        throw new BadRequestException('One or more products in this order require shipping');
+      }
+      if (!resolvedCity || !resolvedAddress) {
+        throw new BadRequestException('city and address are required when shipping is needed');
+      }
+
+      if (input.shippingMode === 'carrier') {
+        const key = input.carrierKey?.trim().toLowerCase();
+        const carrier = key
+          ? shippingCfg.carriers.find((c) => c.key === key)
+          : shippingCfg.carriers.find((c) => c.isDefault) ?? shippingCfg.carriers[0];
+        if (carrier) {
+          effectiveShippingMode = 'carrier';
+          resolvedCarrierKey = carrier.key;
+          resolvedCarrierName = carrier.nameAr || carrier.nameEn;
+          const freeThreshold = carrier.freeShippingThreshold;
+          shippingTotal =
+            freeThreshold !== null && discountedSubtotal.gte(freeThreshold)
+              ? new Prisma.Decimal(0)
+              : new Prisma.Decimal(carrier.flatRate);
+        } else {
+          if (!shippingCfg.manual.enabled) {
+            throw new BadRequestException('No configured shipping method is available for this country');
+          }
+          effectiveShippingMode = 'manual';
+          resolvedCarrierKey = null;
+          resolvedCarrierName = shippingCfg.manual.labelAr || shippingCfg.manual.labelEn;
+          const freeThreshold = shippingCfg.manual.freeShippingThreshold;
+          shippingTotal =
+            freeThreshold !== null && discountedSubtotal.gte(freeThreshold)
+              ? new Prisma.Decimal(0)
+              : new Prisma.Decimal(shippingCfg.manual.flatRate);
+        }
+      } else {
+        if (!shippingCfg.manual.enabled) {
+          throw new BadRequestException('Manual shipping is not enabled for this country');
+        }
+        effectiveShippingMode = 'manual';
+        resolvedCarrierKey = null;
+        resolvedCarrierName = shippingCfg.manual.labelAr || shippingCfg.manual.labelEn;
+        const freeThreshold = shippingCfg.manual.freeShippingThreshold;
+        shippingTotal =
+          freeThreshold !== null && discountedSubtotal.gte(freeThreshold)
+            ? new Prisma.Decimal(0)
+            : new Prisma.Decimal(shippingCfg.manual.flatRate);
+      }
     }
 
     // Validate payment method key & compute optional payment fee surcharge
-    const enabledGateways = await this.paymentGatewaysService.listPublic();
+    const enabledGateways = await this.paymentGatewaysService.listPublic(countryCode);
     const selectedGateway = enabledGateways.find(
       (g) => g.key.toLowerCase() === input.paymentMethodKey.trim().toLowerCase(),
     );
+    if (!selectedGateway) {
+      throw new BadRequestException('Selected payment method is not enabled for this country');
+    }
     const paymentFee = selectedGateway
       ? new Prisma.Decimal(selectedGateway.feeFixed)
           .add(discountedSubtotal.mul(selectedGateway.feePercent).div(100))
@@ -174,6 +345,10 @@ export class OrdersService {
     const reservationExpiresAt = new Date(Date.now() + RESERVATION_TTL_MINUTES * 60 * 1000);
 
     const normalizedPaymentMethod = input.paymentMethodKey.trim().toLowerCase();
+    const guestPaymentToken = input.customerId ? null : randomBytes(32).toString('hex');
+    const guestPaymentTokenHash = guestPaymentToken
+      ? createHash('sha256').update(guestPaymentToken).digest('hex')
+      : null;
     const cleanedReceipt = input.bankTransferReceipt?.trim() || null;
     const isAwaitingBankReview = normalizedPaymentMethod === 'bank_transfer' && Boolean(cleanedReceipt);
 
@@ -182,13 +357,14 @@ export class OrdersService {
       customerName: input.customerName.trim(),
       email: input.customerEmail.trim().toLowerCase(),
       phone: input.customerPhone.trim(),
-      city: input.city.trim(),
-      street: input.address.trim(),
-      address: input.address.trim(),
+      city: resolvedCity,
+      street: resolvedAddress,
+      address: resolvedAddress,
       paymentMethodKey: normalizedPaymentMethod,
       paymentFee: paymentFee.toFixed(2),
-      shippingMode: input.shippingMode,
-      carrierKey: input.carrierKey?.trim().toLowerCase() ?? null,
+      shippingMode: effectiveShippingMode,
+      requiresShipping: orderRequiresShipping ? 'true' : 'false',
+      carrierKey: resolvedCarrierKey,
       carrierName: resolvedCarrierName,
       promoCode: appliedCoupon?.code ?? null,
       ...(cleanedReceipt ? { bankTransferReceipt: cleanedReceipt } : {}),
@@ -201,8 +377,9 @@ export class OrdersService {
           customerId: input.customerId ?? null,
           guestEmail: input.customerEmail.trim().toLowerCase(),
           guestPhone: input.customerPhone.trim(),
-          countryCode: 'SA',
-          currencyCode: 'SAR',
+          guestPaymentTokenHash,
+          countryCode,
+          currencyCode,
           orderStatus: 'PENDING',
           paymentStatus: isAwaitingBankReview ? 'AWAITING_REVIEW' : 'PENDING',
           shippingStatus: 'NOT_SHIPPED',
@@ -271,6 +448,7 @@ export class OrdersService {
 
       return {
         ...order,
+        guestPaymentToken,
         bankTransferReceipt: cleanedReceipt,
         timeline: order.statusHistory,
       };
@@ -370,10 +548,25 @@ export class OrdersService {
 
   async transitionOrderStatus(
     orderId: string,
-    nextStatus: OrderStatus,
+    requestedStatus: OrderLifecycleStatus | OrderStatus,
     actorId: string,
     note?: string,
+    overrides?: {
+      paymentStatus?: PaymentStatus;
+      shippingStatus?: ShippingStatus;
+      carrierName?: string;
+    },
   ) {
+    const stageKey: OrderLifecycleStatus = (ORDER_LIFECYCLE_STATUSES as readonly string[]).includes(
+      requestedStatus,
+    )
+      ? (requestedStatus as OrderLifecycleStatus)
+      : 'PENDING';
+    const target = LIFECYCLE_STAGE_MAP[stageKey];
+    const nextOrderStatus = target.orderStatus;
+    const nextPaymentStatus = overrides?.paymentStatus ?? target.paymentStatus;
+    const nextShippingStatus = overrides?.shippingStatus ?? target.shippingStatus;
+
     return this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id: orderId },
@@ -381,33 +574,79 @@ export class OrdersService {
       });
       if (!order) throw new NotFoundException('Order not found');
 
-      if (order.orderStatus !== nextStatus) {
+      if (order.orderStatus !== nextOrderStatus) {
         const allowed = ALLOWED_ORDER_TRANSITIONS[order.orderStatus] ?? [];
-        if (!allowed.includes(nextStatus)) {
+        if (!allowed.includes(nextOrderStatus)) {
           throw new ConflictException(
-            `Invalid order status transition from ${order.orderStatus} to ${nextStatus}`,
+            `Invalid order status transition from ${order.orderStatus} to ${nextOrderStatus}`,
           );
         }
       }
 
+      const prevSnap =
+        order.shippingAddressSnap && typeof order.shippingAddressSnap === 'object'
+          ? { ...(order.shippingAddressSnap as Record<string, unknown>) }
+          : {};
+      const updatedSnap: Record<string, unknown> = {
+        ...prevSnap,
+        stageStatus: stageKey,
+        ...(overrides?.carrierName?.trim() ? { carrierName: overrides.carrierName.trim() } : {}),
+      };
+
       const updated = await tx.order.update({
         where: { id: orderId },
-        data: { orderStatus: nextStatus },
+        data: {
+          orderStatus: nextOrderStatus,
+          ...(nextPaymentStatus ? { paymentStatus: nextPaymentStatus } : {}),
+          ...(nextShippingStatus ? { shippingStatus: nextShippingStatus } : {}),
+          shippingAddressSnap: updatedSnap as Prisma.InputJsonValue,
+        },
       });
 
+      const historyNote = note?.trim() || target.defaultNoteAr;
       await tx.orderStatusHistory.create({
         data: {
           orderId,
           domain: 'ORDER',
           fromStatus: order.orderStatus,
-          toStatus: nextStatus,
-          note: note?.trim() || null,
+          toStatus: stageKey,
+          note: historyNote,
           actorId,
         },
       });
 
+      if (nextPaymentStatus && nextPaymentStatus !== order.paymentStatus) {
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId,
+            domain: 'PAYMENT',
+            fromStatus: order.paymentStatus,
+            toStatus: nextPaymentStatus,
+            note: historyNote,
+            actorId,
+          },
+        });
+      }
+
+      if (nextShippingStatus && nextShippingStatus !== order.shippingStatus) {
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId,
+            domain: 'SHIPPING',
+            fromStatus: order.shippingStatus,
+            toStatus: nextShippingStatus,
+            note: historyNote,
+            actorId,
+          },
+        });
+      }
+
       // Release reserved stock if cancelled prior to capture/shipment
-      if (nextStatus === 'CANCELLED' && order.orderStatus !== 'CANCELLED' && order.paymentStatus !== 'PAID') {
+      if (
+        nextOrderStatus === 'CANCELLED' &&
+        order.orderStatus !== 'CANCELLED' &&
+        order.paymentStatus !== 'PAID'
+      ) {
         for (const item of order.items) {
           await this.inventoryService.releaseReservedStock(
             {
@@ -429,6 +668,7 @@ export class OrdersService {
 
       return {
         ...updated,
+        displayStatus: resolveOrderDisplayStatus(updated),
         statusHistory,
         timeline: statusHistory,
       };
@@ -525,6 +765,7 @@ export class OrdersService {
 
       return {
         ...updated,
+        displayStatus: resolveOrderDisplayStatus(updated),
         bankTransferReceipt:
           typeof updatedSnap.bankTransferReceipt === 'string'
             ? updatedSnap.bankTransferReceipt
@@ -568,6 +809,7 @@ export class OrdersService {
     return {
       orderNumber: order.orderNumber,
       orderStatus: order.orderStatus,
+      displayStatus: resolveOrderDisplayStatus(order),
       paymentStatus: order.paymentStatus,
       shippingStatus: order.shippingStatus,
       currencyCode: order.currencyCode,
@@ -580,6 +822,7 @@ export class OrdersService {
       updatedAt: order.updatedAt,
       city: typeof addressSnap.city === 'string' ? addressSnap.city : null,
       shippingMode: typeof addressSnap.shippingMode === 'string' ? addressSnap.shippingMode : null,
+      requiresShipping: addressSnap.requiresShipping !== 'false' && addressSnap.shippingMode !== 'none',
       paymentMethodKey:
         typeof addressSnap.paymentMethodKey === 'string' ? addressSnap.paymentMethodKey : null,
       carrierKey: typeof addressSnap.carrierKey === 'string' ? addressSnap.carrierKey : null,

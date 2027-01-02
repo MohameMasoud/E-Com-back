@@ -38,6 +38,7 @@ describe('PaymentsService Integration Safeguards (Phase 8 Unit Suite)', () => {
       id: 'pay-uuid-1',
       status: 'PENDING',
       attempts: [{ safePayload: { redirectUrl: 'https://checkout.example.com/inv_1' } }],
+      order: { customerId: 'cust-1', guestPaymentTokenHash: null },
     });
 
     const result = await service.initializeForOrder({
@@ -49,6 +50,29 @@ describe('PaymentsService Integration Safeguards (Phase 8 Unit Suite)', () => {
 
     expect(result.payment.id).toBe('pay-uuid-1');
     expect(result.redirectUrl).toBe('https://checkout.example.com/inv_1');
+  });
+
+  it('requires the guest payment capability token before reusing a guest payment session', async () => {
+    const { service, prisma } = buildService();
+    (prisma.payment.findUnique as jest.Mock).mockResolvedValue({
+      id: 'pay-guest-1',
+      status: 'PENDING',
+      attempts: [],
+      order: {
+        customerId: null,
+        guestPaymentTokenHash:
+          'c7eec59e708f2f3786f0d4012e9fa8d4a0f4bb62a0d4c8070b44198b94c5b571',
+      },
+    });
+
+    await expect(
+      service.initializeForOrder({
+        orderId: 'order-guest-1',
+        guestPaymentToken: 'wrong-token',
+        idempotencyKey: 'idem-guest-123456',
+        callbackUrl: 'https://store.example.com/payment/return',
+      }),
+    ).rejects.toThrow(NotFoundException);
   });
 
   it('blocks one customer from verifying another customer payment', async () => {

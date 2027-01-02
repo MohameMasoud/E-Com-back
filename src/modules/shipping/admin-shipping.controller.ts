@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Post, Put, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiProperty, ApiPropertyOptional, ApiTags } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
 import {
@@ -86,16 +86,27 @@ export class AdminShippingController {
   @Get('config')
   @RequirePermissions('shipping.manage')
   @ApiOperation({ summary: 'Get shipping mode, manual settings, and all carriers with vault/validation status (Admin)' })
-  async getConfig() {
-    const data = await this.shippingConfigService.getAdminConfig();
+  async getConfig(@Query('countryCode') countryCode = 'SA') {
+    const data = await this.shippingConfigService.getAdminConfig(countryCode);
+    return { success: true, data };
+  }
+
+  @Get('countries')
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({ summary: 'List active countries for shipping configuration (Admin)' })
+  async listActiveCountries() {
+    const data = await this.shippingConfigService.listActiveCountries();
     return { success: true, data };
   }
 
   @Put('config')
   @RequirePermissions('shipping.manage')
   @ApiOperation({ summary: 'Update shipping mode, manual settings, and carrier configurations (Admin)' })
-  async updateConfig(@Body() dto: UpdateShippingConfigDto) {
-    const data = await this.shippingConfigService.updateConfig(dto);
+  async updateConfig(
+    @Body() dto: UpdateShippingConfigDto,
+    @Query('countryCode') countryCode = 'SA',
+  ) {
+    const data = await this.shippingConfigService.updateConfig(dto, countryCode);
     return { success: true, data };
   }
 

@@ -35,13 +35,16 @@ function buildStorageKeyForUrl(url: string): string {
   return `external-${hash}`;
 }
 
+const PRODUCT_SHIPPING_FLAGS_KEY = 'product_shipping_flags';
+
 function mapProductResponse<
   T extends {
+    id: string;
     images?: Array<{ mediaAsset?: { publicUrl: string } | null }>;
     categories?: Array<{ category?: { slug: string; nameAr: string; nameEn: string } | null }>;
     inventory?: { onHandQty: number; reservedQty: number } | null;
   },
->(product: T) {
+>(product: T, shippingFlags: Record<string, boolean> = {}) {
   const imageUrls = (product.images ?? [])
     .map((img) => img.mediaAsset?.publicUrl)
     .filter((url): url is string => Boolean(url));
@@ -55,6 +58,7 @@ function mapProductResponse<
     imageUrls,
     category: primaryCategory?.slug ?? primaryCategory?.nameEn ?? null,
     availableQty,
+    requiresShipping: shippingFlags[product.id] !== false,
   };
 }
 
@@ -62,6 +66,54 @@ function mapProductResponse<
 @Controller('products')
 export class ProductsController {
   constructor(private readonly prisma: PrismaService) {}
+
+  private async readShippingFlags(
+    client: Prisma.TransactionClient | PrismaService = this.prisma,
+  ): Promise<Record<string, boolean>> {
+    const setting = await client.storeSetting.findUnique({
+      where: { key: PRODUCT_SHIPPING_FLAGS_KEY },
+      select: { value: true },
+    });
+    if (!setting?.value || typeof setting.value !== 'object' || Array.isArray(setting.value)) {
+      return {};
+    }
+    const result: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(setting.value as Record<string, unknown>)) {
+      if (typeof v === 'boolean') {
+        result[k] = v;
+      }
+    }
+    return result;
+  }
+
+  private async writeShippingFlag(
+    tx: Prisma.TransactionClient,
+    productId: string,
+    requiresShipping: boolean,
+  ): Promise<Record<string, boolean>> {
+    const current = await this.readShippingFlags(tx);
+    const next: Record<string, boolean> = { ...current };
+    if (requiresShipping) {
+      delete next[productId];
+    } else {
+      next[productId] = false;
+    }
+    await tx.storeSetting.upsert({
+      where: { key: PRODUCT_SHIPPING_FLAGS_KEY },
+      update: {
+        value: next as unknown as Prisma.InputJsonValue,
+        isPublic: false,
+        description: 'Per-product requiresShipping override flags (false = no shipping required)',
+      },
+      create: {
+        key: PRODUCT_SHIPPING_FLAGS_KEY,
+        value: next as unknown as Prisma.InputJsonValue,
+        isPublic: false,
+        description: 'Per-product requiresShipping override flags (false = no shipping required)',
+      },
+    });
+    return next;
+  }
 
   private async resolveCategoryIds(
     tx: Prisma.TransactionClient,
@@ -202,9 +254,11 @@ export class ProductsController {
       this.prisma.product.count({ where }),
     ]);
 
+    const shippingFlags = await this.readShippingFlags();
+
     return {
       success: true,
-      data: items.map((p) => mapProductResponse(p)),
+      data: items.map((p) => mapProductResponse(p, shippingFlags)),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -224,7 +278,8 @@ export class ProductsController {
     if (!product || product.status !== 'PUBLISHED') {
       throw new NotFoundException('Product not found');
     }
-    return { success: true, data: mapProductResponse(product) };
+    const shippingFlags = await this.readShippingFlags();
+    return { success: true, data: mapProductResponse(product, shippingFlags) };
   }
 
   @Post()
@@ -247,6 +302,8 @@ export class ProductsController {
           descriptionEn: dto.descriptionEn,
           regularPrice: new Prisma.Decimal(dto.regularPrice),
           salePrice: dto.salePrice ? new Prisma.Decimal(dto.salePrice) : null,
+          regularPriceEgp: dto.regularPriceEgp ? new Prisma.Decimal(dto.regularPriceEgp) : null,
+          salePriceEgp: dto.salePriceEgp ? new Prisma.Decimal(dto.salePriceEgp) : null,
           weightGrams: dto.weightGrams ?? 0,
           hasVariants: dto.hasVariants ?? false,
           trackInventory: dto.trackInventory ?? true,
@@ -290,7 +347,12 @@ export class ProductsController {
         }
       }
 
-      return tx.product.findUniqueOrThrow({
+      const shippingFlags =
+        dto.requiresShipping !== undefined
+          ? await this.writeShippingFlag(tx, product.id, dto.requiresShipping)
+          : await this.readShippingFlags(tx);
+
+      const full = await tx.product.findUniqueOrThrow({
         where: { id: product.id },
         include: {
           images: { include: { mediaAsset: true }, orderBy: { sortOrder: 'asc' } },
@@ -298,9 +360,10 @@ export class ProductsController {
           inventory: { select: { onHandQty: true, reservedQty: true } },
         },
       });
+      return { product: full, shippingFlags };
     });
 
-    return { success: true, data: mapProductResponse(created) };
+    return { success: true, data: mapProductResponse(created.product, created.shippingFlags) };
   }
 
   @Patch(':id')
@@ -340,6 +403,12 @@ export class ProductsController {
         ...(dto.regularPrice ? { regularPrice: new Prisma.Decimal(dto.regularPrice) } : {}),
         ...(dto.salePrice !== undefined
           ? { salePrice: dto.salePrice ? new Prisma.Decimal(dto.salePrice) : null }
+          : {}),
+        ...(dto.regularPriceEgp !== undefined
+          ? { regularPriceEgp: dto.regularPriceEgp ? new Prisma.Decimal(dto.regularPriceEgp) : null }
+          : {}),
+        ...(dto.salePriceEgp !== undefined
+          ? { salePriceEgp: dto.salePriceEgp ? new Prisma.Decimal(dto.salePriceEgp) : null }
           : {}),
       };
 
@@ -402,7 +471,12 @@ export class ProductsController {
         }
       }
 
-      return tx.product.findUniqueOrThrow({
+      const shippingFlags =
+        dto.requiresShipping !== undefined
+          ? await this.writeShippingFlag(tx, id, dto.requiresShipping)
+          : await this.readShippingFlags(tx);
+
+      const full = await tx.product.findUniqueOrThrow({
         where: { id },
         include: {
           images: { include: { mediaAsset: true }, orderBy: { sortOrder: 'asc' } },
@@ -410,9 +484,10 @@ export class ProductsController {
           inventory: { select: { onHandQty: true, reservedQty: true } },
         },
       });
+      return { product: full, shippingFlags };
     });
 
-    return { success: true, data: mapProductResponse(updated) };
+    return { success: true, data: mapProductResponse(updated.product, updated.shippingFlags) };
   }
 
   @Delete(':id')

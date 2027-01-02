@@ -36,9 +36,12 @@ import {
   IsString,
   MaxLength,
   Min,
+  registerDecorator,
+  type ValidationArguments,
+  type ValidationOptions,
   ValidateNested,
 } from 'class-validator';
-import { OrderStatus } from '@prisma/client';
+import { PaymentStatus, ShippingStatus } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { mkdir, writeFile } from 'fs/promises';
 import { memoryStorage } from 'multer';
@@ -48,10 +51,40 @@ import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-a
 import { OptionalJwtAuthGuard } from '../../common/auth/optional-jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequireActor, RequirePermissions } from '../../common/auth/permissions.decorator';
-import { IsSaudiPhone } from '../../common/validators/saudi.validators';
-import { OrdersService } from './orders.service';
+import {
+  ORDER_LIFECYCLE_STATUSES,
+  OrdersService,
+  resolveOrderDisplayStatus,
+  type OrderLifecycleStatus,
+} from './orders.service';
 
 const MAX_RECEIPT_BYTES = 5 * 1024 * 1024; // 5 MB
+
+function IsCheckoutPhone(validationOptions?: ValidationOptions): PropertyDecorator {
+  return (object, propertyName) => {
+    registerDecorator({
+      name: 'isCheckoutPhone',
+      target: object.constructor,
+      propertyName: String(propertyName),
+      options: validationOptions,
+      validator: {
+        validate(value: unknown, args: ValidationArguments): boolean {
+          if (typeof value !== 'string') return false;
+          const dto = args.object as { countryCode?: string };
+          return dto.countryCode === 'EG'
+            ? /^(?:(?:\+20|0020)\s?1[0125]\d{8}|0?1[0125]\d{8})$/.test(value.trim())
+            : /^05\d{8}$/.test(value.trim());
+        },
+        defaultMessage(args: ValidationArguments): string {
+          const dto = args.object as { countryCode?: string };
+          return dto.countryCode === 'EG'
+            ? 'Egyptian phone number must be a valid mobile number'
+            : 'Saudi phone number must use the 05XXXXXXXX format';
+        },
+      },
+    });
+  };
+}
 
 const ALLOWED_RECEIPT_TYPES: Record<string, string> = {
   'image/jpeg': 'jpg',
@@ -122,14 +155,22 @@ class CreateOrderDto {
   // Storefront direct checkout fields
   @ApiPropertyOptional({ example: 'أحمد العتيبي' }) @IsOptional() @IsString() customerName?: string;
   @ApiPropertyOptional({ example: 'ahmed@example.com' }) @IsOptional() @IsEmail() customerEmail?: string;
-  @ApiPropertyOptional({ example: '0501234567' }) @IsOptional() @IsString() @IsSaudiPhone() customerPhone?: string;
+  @ApiPropertyOptional({ example: '0501234567' })
+  @IsOptional()
+  @IsString()
+  @IsCheckoutPhone()
+  customerPhone?: string;
+  @ApiPropertyOptional({ enum: ['SA', 'EG'], default: 'SA' })
+  @IsOptional()
+  @IsIn(['SA', 'EG'])
+  countryCode?: 'SA' | 'EG';
   @ApiPropertyOptional({ example: 'Riyadh' }) @IsOptional() @IsString() city?: string;
   @ApiPropertyOptional({ example: 'King Fahd Rd, Bldg 12' }) @IsOptional() @IsString() address?: string;
   @ApiPropertyOptional({ example: 'cod' }) @IsOptional() @IsString() paymentMethodKey?: string;
-  @ApiPropertyOptional({ enum: ['manual', 'carrier'] })
+  @ApiPropertyOptional({ enum: ['manual', 'carrier', 'none'] })
   @IsOptional()
-  @IsIn(['manual', 'carrier'])
-  shippingMode?: 'manual' | 'carrier';
+  @IsIn(['manual', 'carrier', 'none'])
+  shippingMode?: 'manual' | 'carrier' | 'none';
   @ApiPropertyOptional({ example: 'aramex' }) @IsOptional() @IsString() carrierKey?: string;
   @ApiPropertyOptional({ example: 'WELCOME10' }) @IsOptional() @IsString() promoCode?: string;
   @ApiPropertyOptional({ type: [OrderLineItemInputDto] })
@@ -155,7 +196,21 @@ class CreateOrderDto {
 }
 
 class UpdateOrderStatusDto {
-  @ApiProperty({ enum: OrderStatus }) @IsEnum(OrderStatus) status!: OrderStatus;
+  @ApiProperty({ enum: ORDER_LIFECYCLE_STATUSES })
+  @IsIn(ORDER_LIFECYCLE_STATUSES)
+  status!: OrderLifecycleStatus;
+
+  @ApiPropertyOptional({ enum: PaymentStatus })
+  @IsOptional()
+  @IsEnum(PaymentStatus)
+  paymentStatus?: PaymentStatus;
+
+  @ApiPropertyOptional({ enum: ShippingStatus })
+  @IsOptional()
+  @IsEnum(ShippingStatus)
+  shippingStatus?: ShippingStatus;
+
+  @ApiPropertyOptional() @IsOptional() @IsString() @MaxLength(120) carrierName?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() note?: string;
 }
 
@@ -239,17 +294,17 @@ export class OrdersController {
   @ApiOperation({ summary: 'Create order from storefront payload or authenticated customer cart' })
   async create(@Req() req: AuthenticatedRequest, @Body() dto: CreateOrderDto) {
     if (dto.items?.length) {
+      const requiresAddress = dto.shippingMode !== 'none';
       if (
         !dto.customerName?.trim() ||
         !dto.customerEmail?.trim() ||
         !dto.customerPhone?.trim() ||
-        !dto.city?.trim() ||
-        !dto.address?.trim() ||
         !dto.paymentMethodKey?.trim() ||
-        !dto.shippingMode
+        !dto.shippingMode ||
+        (requiresAddress && (!dto.city?.trim() || !dto.address?.trim()))
       ) {
         throw new BadRequestException(
-          'customerName, customerEmail, customerPhone, city, address, paymentMethodKey, and shippingMode are required',
+          'customerName, customerEmail, customerPhone, paymentMethodKey, and shippingMode (plus city and address when shipping is required) are required',
         );
       }
 
@@ -261,8 +316,9 @@ export class OrdersController {
         customerName: dto.customerName,
         customerEmail: dto.customerEmail,
         customerPhone: dto.customerPhone,
-        city: dto.city,
-        address: dto.address,
+        countryCode: dto.countryCode ?? 'SA',
+        city: dto.city?.trim() || '',
+        address: dto.address?.trim() || '',
         paymentMethodKey: dto.paymentMethodKey,
         shippingMode: dto.shippingMode,
         carrierKey: dto.carrierKey,
@@ -313,7 +369,11 @@ export class OrdersController {
     });
     return {
       success: true,
-      data: data.map((order) => ({ ...order, timeline: order.statusHistory })),
+      data: data.map((order) => ({
+        ...order,
+        displayStatus: resolveOrderDisplayStatus(order),
+        timeline: order.statusHistory,
+      })),
     };
   }
 
@@ -337,6 +397,7 @@ export class OrdersController {
       success: true,
       data: data.map((order) => ({
         ...order,
+        displayStatus: resolveOrderDisplayStatus(order),
         bankTransferReceipt: extractReceiptUrl(order.shippingAddressSnap),
         timeline: order.statusHistory,
       })),
@@ -365,6 +426,7 @@ export class OrdersController {
       success: true,
       data: {
         ...order,
+        displayStatus: resolveOrderDisplayStatus(order),
         bankTransferReceipt: extractReceiptUrl(order.shippingAddressSnap),
         timeline: order.statusHistory,
       },
@@ -386,6 +448,11 @@ export class OrdersController {
       dto.status,
       req.user!.sub,
       dto.note,
+      {
+        paymentStatus: dto.paymentStatus,
+        shippingStatus: dto.shippingStatus,
+        carrierName: dto.carrierName,
+      },
     );
     return { success: true, data };
   }

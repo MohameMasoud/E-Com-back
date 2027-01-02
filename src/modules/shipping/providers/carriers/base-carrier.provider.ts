@@ -13,7 +13,7 @@ import type {
 } from '../../contracts/shipping-provider.interface';
 
 export interface CarrierMetadata {
-  key: 'aramex' | 'smsa' | 'dhl' | 'spl' | 'redbox';
+  key: 'aramex';
   nameAr: string;
   nameEn: string;
   trackingPrefix: string;
@@ -46,8 +46,10 @@ export abstract class BaseCarrierShippingAdapter implements ShippingProvider {
   }
 
   async getRates(query: ShippingRateQuery): Promise<ShippingRateOption[]> {
+    const countryCode = query.countryCode.trim().toUpperCase();
+    const settingKey = countryCode === 'SA' ? 'shipping_config' : `shipping_config_${countryCode}`;
     const setting = await this.prisma.storeSetting.findUnique({
-      where: { key: 'shipping_config' },
+      where: { key: settingKey },
       select: { value: true },
     });
 
@@ -97,8 +99,14 @@ export abstract class BaseCarrierShippingAdapter implements ShippingProvider {
   }
 
   async createShipment(input: CreateShipmentInput): Promise<ShipmentResult> {
+    const order = await this.prisma.order.findUnique({
+      where: { id: input.orderId },
+      select: { countryCode: true },
+    });
+    const countryCode = order?.countryCode.toUpperCase() ?? 'SA';
+    const settingKey = countryCode === 'SA' ? 'shipping_config' : `shipping_config_${countryCode}`;
     const setting = await this.prisma.storeSetting.findUnique({
-      where: { key: 'shipping_config' },
+      where: { key: settingKey },
       select: { value: true },
     });
     const value = setting?.value as

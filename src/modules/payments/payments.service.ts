@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { PaymentStatus, Prisma } from '@prisma/client';
+import { createHash, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { InventoryService } from '../inventory/inventory.service';
 import { PaymentProviderRegistry } from './registry/payment-provider.registry';
@@ -24,7 +25,8 @@ export class PaymentsService {
 
   async initializeForOrder(input: {
     orderId: string;
-    actorId: string;
+    actorId?: string;
+    guestPaymentToken?: string;
     idempotencyKey: string;
     callbackUrl: string;
     successUrl?: string;
@@ -34,9 +36,15 @@ export class PaymentsService {
     // 1. Idempotency check (preserve consistent { payment, redirectUrl } response shape)
     const existing = await this.prisma.payment.findUnique({
       where: { idempotencyKey: input.idempotencyKey },
-      include: { attempts: { orderBy: { createdAt: 'desc' }, take: 1 } },
+      include: {
+        attempts: { orderBy: { createdAt: 'desc' }, take: 1 },
+        order: { select: { customerId: true, guestPaymentTokenHash: true } },
+      },
     });
     if (existing) {
+      if (!this.canAccessOrder(existing.order, input.actorId, input.guestPaymentToken)) {
+        throw new NotFoundException('Order not found');
+      }
       const latestPayload = existing.attempts[0]?.safePayload as { redirectUrl?: string | null } | null;
       return {
         payment: existing,
@@ -51,23 +59,45 @@ export class PaymentsService {
         id: true,
         orderNumber: true,
         customerId: true,
+        guestPaymentTokenHash: true,
         countryCode: true,
         currencyCode: true,
         grandTotal: true,
         paymentStatus: true,
+        guestEmail: true,
+        guestPhone: true,
+        shippingAddressSnap: true,
       },
     });
     if (!order) {
       throw new NotFoundException('Order not found');
     }
-    if (order.customerId && order.customerId !== input.actorId) {
+    if (!this.canAccessOrder(order, input.actorId, input.guestPaymentToken)) {
       throw new NotFoundException('Order not found');
     }
     if (order.paymentStatus === 'PAID') {
       throw new ConflictException('Order is already paid');
     }
 
-    const provider = await this.registry.resolveForCountry(order.countryCode, input.providerKey);
+    const snapshot =
+      order.shippingAddressSnap &&
+      typeof order.shippingAddressSnap === 'object' &&
+      !Array.isArray(order.shippingAddressSnap)
+        ? (order.shippingAddressSnap as Record<string, unknown>)
+        : {};
+    const selectedProvider =
+      typeof snapshot.paymentMethodKey === 'string' ? snapshot.paymentMethodKey.toLowerCase() : undefined;
+    if (
+      selectedProvider &&
+      input.providerKey &&
+      input.providerKey.toLowerCase() !== selectedProvider
+    ) {
+      throw new BadRequestException('Payment provider does not match the order payment method');
+    }
+    const provider = await this.registry.resolveForCountry(
+      order.countryCode,
+      input.providerKey ?? selectedProvider,
+    );
 
     // 3. Persist pending payment record BEFORE external HTTP call
     const payment = await this.prisma.payment.create({
@@ -93,6 +123,18 @@ export class PaymentsService {
         callbackUrl: input.callbackUrl,
         successUrl: input.successUrl,
         backUrl: input.backUrl,
+        metadata: {
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+          customerEmail: order.guestEmail ?? '',
+          customerPhone: order.guestPhone ?? '',
+          customerName:
+            order.shippingAddressSnap &&
+            typeof order.shippingAddressSnap === 'object' &&
+            typeof (order.shippingAddressSnap as Record<string, unknown>).customerName === 'string'
+              ? String((order.shippingAddressSnap as Record<string, unknown>).customerName)
+              : '',
+        },
       });
 
       const updated = await this.prisma.payment.update({
@@ -128,6 +170,21 @@ export class PaymentsService {
       });
       throw err;
     }
+  }
+
+  private canAccessOrder(
+    order: { customerId: string | null; guestPaymentTokenHash?: string | null },
+    actorId?: string,
+    guestPaymentToken?: string,
+  ): boolean {
+    if (order.customerId) return Boolean(actorId && order.customerId === actorId);
+    if (!guestPaymentToken || !order.guestPaymentTokenHash) return false;
+    const providedHash = createHash('sha256').update(guestPaymentToken).digest();
+    const expectedHash = Buffer.from(order.guestPaymentTokenHash, 'hex');
+    return (
+      expectedHash.length === providedHash.length &&
+      timingSafeEqual(expectedHash, providedHash)
+    );
   }
 
   /**
@@ -236,8 +293,10 @@ export class PaymentsService {
     // Double-check verified amount when marking PAID
     if (
       event.status === 'PAID' &&
-      event.verifiedAmountDecimal &&
-      event.verifiedAmountDecimal !== payment.order.grandTotal.toFixed(2)
+      ((event.verifiedAmountDecimal &&
+        event.verifiedAmountDecimal !== payment.order.grandTotal.toFixed(2)) ||
+        (event.currencyCode &&
+          event.currencyCode.toUpperCase() !== payment.order.currencyCode.toUpperCase()))
     ) {
       await this.prisma.paymentWebhook.update({
         where: {
@@ -246,7 +305,7 @@ export class PaymentsService {
             externalEventId: event.eventId,
           },
         },
-        data: { errorMessage: 'Webhook amount mismatch against order total' },
+        data: { errorMessage: 'Webhook amount or currency mismatch against order total' },
       });
       throw new ConflictException('Webhook amount mismatch');
     }
