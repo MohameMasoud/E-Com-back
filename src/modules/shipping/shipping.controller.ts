@@ -252,6 +252,38 @@ export class ShippingController {
     return { success: true, data };
   }
 
+  @Post('orders/:orderId/aramex/create-shipment')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({
+    summary: 'Create (or return existing) Aramex shipment & PDF waybill LabelURL for an order (Admin)',
+  })
+  async createAramexShipmentForOrder(
+    @Param('orderId', ParseUUIDPipe) orderId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const data = await this.shippingService.createManualShipment({
+      orderId,
+      carrierKey: 'aramex',
+      providerKey: 'aramex',
+      carrierName: 'Aramex',
+      autoCreated: false,
+      actorId: req.user!.sub,
+    });
+    return { success: true, data };
+  }
+
+  @Post('aramex/sync-all')
+  @ApiBearerAuth()
+  @UseGuards(JwtAuthGuard, PermissionsGuard)
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({ summary: 'Pull latest tracking updates for all active Aramex shipments (Admin)' })
+  async syncAllAramexShipments(@Req() req: AuthenticatedRequest) {
+    const data = await this.shippingService.syncAllActiveAramexShipments(req.user!.sub);
+    return { success: true, data };
+  }
+
   @Post('orders/:orderId/simulate-status')
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard, PermissionsGuard)

@@ -5,12 +5,14 @@ import {
   IsArray,
   IsBoolean,
   IsDefined,
+  IsEmail,
   IsIn,
   IsInt,
   IsNumber,
   IsOptional,
   IsString,
   Min,
+  ValidateIf,
   ValidateNested,
 } from 'class-validator';
 import { JwtAuthGuard } from '../../common/auth/jwt-auth.guard';
@@ -28,6 +30,65 @@ class ManualShippingConfigDto {
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(0) estimatedDaysMin?: number;
   @ApiPropertyOptional() @IsOptional() @IsInt() @Min(0) estimatedDaysMax?: number;
   @ApiPropertyOptional() @IsOptional() @IsString() notes?: string;
+}
+
+class AramexSenderSettingsDto {
+  @ApiPropertyOptional({ example: 'متجر العطور' }) @IsOptional() @IsString() name?: string;
+  @ApiPropertyOptional({ example: 'Perfume Store LLC' }) @IsOptional() @IsString() company?: string;
+  @ApiPropertyOptional({ example: '+966500000000' }) @IsOptional() @IsString() phone?: string;
+  @ApiPropertyOptional() @IsOptional() @IsString() phone2?: string;
+  @ApiPropertyOptional({ example: 'shipping@store.com' })
+  @IsOptional()
+  @ValidateIf((_obj, value) => typeof value === 'string' && value.trim().length > 0)
+  @IsEmail()
+  email?: string;
+  @ApiPropertyOptional({ example: 'SA' }) @IsOptional() @IsString() countryCode?: string;
+  @ApiPropertyOptional({ example: 'Riyadh' }) @IsOptional() @IsString() state?: string;
+  @ApiPropertyOptional({ example: 'Riyadh' }) @IsOptional() @IsString() city?: string;
+  @ApiPropertyOptional({ example: 'King Fahd Road, Building 12' }) @IsOptional() @IsString() line1?: string;
+  @ApiPropertyOptional({ example: 'District Al Olaya' }) @IsOptional() @IsString() line2?: string;
+  @ApiPropertyOptional({ example: '12211' }) @IsOptional() @IsString() postcode?: string;
+  @ApiPropertyOptional({ example: 'Main Warehouse Reception' }) @IsOptional() @IsString() pickupLocation?: string;
+}
+
+class AramexPackageSettingsDto {
+  @ApiPropertyOptional({ example: 20 }) @IsOptional() @IsNumber() @Min(0) lengthCm?: number;
+  @ApiPropertyOptional({ example: 20 }) @IsOptional() @IsNumber() @Min(0) widthCm?: number;
+  @ApiPropertyOptional({ example: 20 }) @IsOptional() @IsNumber() @Min(0) heightCm?: number;
+  @ApiPropertyOptional({ example: 1 }) @IsOptional() @IsNumber() @Min(0) weightKg?: number;
+  @ApiPropertyOptional({ example: 'Online store order' }) @IsOptional() @IsString() descriptionOfGoods?: string;
+  @ApiPropertyOptional({ enum: ['AUTO', 'DOM', 'EXP'] })
+  @IsOptional()
+  @IsIn(['AUTO', 'DOM', 'EXP'])
+  productGroup?: 'AUTO' | 'DOM' | 'EXP';
+  @ApiPropertyOptional({ example: 'ONP' }) @IsOptional() @IsString() productType?: string;
+}
+
+class AramexAutomationSettingsDto {
+  @ApiPropertyOptional({ example: true }) @IsOptional() @IsBoolean() autoCreateOnPaid?: boolean;
+  @ApiPropertyOptional({ example: true }) @IsOptional() @IsBoolean() autoCreateOnConfirm?: boolean;
+  @ApiPropertyOptional({ example: true }) @IsOptional() @IsBoolean() autoCreateOnCod?: boolean;
+  @ApiPropertyOptional({ example: false }) @IsOptional() @IsBoolean() useLiveRates?: boolean;
+}
+
+class AramexSettingsDto {
+  @ApiPropertyOptional({ type: AramexSenderSettingsDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => AramexSenderSettingsDto)
+  sender?: AramexSenderSettingsDto;
+
+  @ApiPropertyOptional({ type: AramexPackageSettingsDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => AramexPackageSettingsDto)
+  package?: AramexPackageSettingsDto;
+
+  @ApiPropertyOptional({ type: AramexAutomationSettingsDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => AramexAutomationSettingsDto)
+  automation?: AramexAutomationSettingsDto;
 }
 
 class CarrierConfigUpdateItemDto {
@@ -61,6 +122,12 @@ class UpdateShippingConfigDto {
   @ValidateNested({ each: true })
   @Type(() => CarrierConfigUpdateItemDto)
   carriers?: CarrierConfigUpdateItemDto[];
+
+  @ApiPropertyOptional({ type: AramexSettingsDto })
+  @IsOptional()
+  @ValidateNested()
+  @Type(() => AramexSettingsDto)
+  aramexSettings?: AramexSettingsDto;
 }
 
 class SaveCarrierCredentialsDto {
@@ -85,7 +152,7 @@ export class AdminShippingController {
 
   @Get('config')
   @RequirePermissions('shipping.manage')
-  @ApiOperation({ summary: 'Get shipping mode, manual settings, and all carriers with vault/validation status (Admin)' })
+  @ApiOperation({ summary: 'Get shipping mode, manual settings, Aramex sender/automation settings, and all carriers with vault/validation status (Admin)' })
   async getConfig(@Query('countryCode') countryCode = 'SA') {
     const data = await this.shippingConfigService.getAdminConfig(countryCode);
     return { success: true, data };
@@ -101,12 +168,31 @@ export class AdminShippingController {
 
   @Put('config')
   @RequirePermissions('shipping.manage')
-  @ApiOperation({ summary: 'Update shipping mode, manual settings, and carrier configurations (Admin)' })
+  @ApiOperation({ summary: 'Update shipping mode, manual settings, Aramex settings, and carrier configurations (Admin)' })
   async updateConfig(
     @Body() dto: UpdateShippingConfigDto,
     @Query('countryCode') countryCode = 'SA',
   ) {
     const data = await this.shippingConfigService.updateConfig(dto, countryCode);
+    return { success: true, data };
+  }
+
+  @Get('aramex/settings')
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({ summary: 'Get saved Aramex sender, package defaults, and automation settings (Admin)' })
+  async getAramexSettings(@Query('countryCode') countryCode = 'SA') {
+    const data = await this.shippingConfigService.getAramexSettings(countryCode);
+    return { success: true, data };
+  }
+
+  @Put('aramex/settings')
+  @RequirePermissions('shipping.manage')
+  @ApiOperation({ summary: 'Update Aramex sender, package defaults, and automation settings (Admin)' })
+  async updateAramexSettings(
+    @Body() dto: AramexSettingsDto,
+    @Query('countryCode') countryCode = 'SA',
+  ) {
+    const data = await this.shippingConfigService.updateAramexSettings(dto, countryCode);
     return { success: true, data };
   }
 
@@ -118,11 +204,13 @@ export class AdminShippingController {
   async saveCarrierCredentials(
     @Param('key') key: string,
     @Body() dto: SaveCarrierCredentialsDto,
+    @Query('countryCode') countryCode = 'SA',
   ) {
     const data = await this.shippingConfigService.saveCarrierCredentials(
       key,
       dto.encryptedEnvelope,
       dto.mode,
+      countryCode,
     );
     return { success: true, data };
   }
@@ -130,10 +218,13 @@ export class AdminShippingController {
   @Post('carriers/:key/validate')
   @RequirePermissions('shipping.manage')
   @ApiOperation({
-    summary: 'Validate stored shipping carrier credentials and mode match',
+    summary: 'Validate stored shipping carrier credentials, sender info, and live connectivity',
   })
-  async validateCarrierCredentials(@Param('key') key: string) {
-    const data = await this.shippingConfigService.validateCarrierCredentials(key);
+  async validateCarrierCredentials(
+    @Param('key') key: string,
+    @Query('countryCode') countryCode = 'SA',
+  ) {
+    const data = await this.shippingConfigService.validateCarrierCredentials(key, countryCode);
     return { success: true, data };
   }
 }

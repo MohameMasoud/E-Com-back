@@ -2,6 +2,7 @@ import {
   BadRequestException,
   ConflictException,
   Injectable,
+  Logger,
   NotFoundException,
   ServiceUnavailableException,
   UnauthorizedException,
@@ -12,6 +13,22 @@ import { PrismaService } from '../../database/prisma.service';
 import { CryptoVaultService } from '../security/crypto-vault.service';
 import type { ShippingRateOption, ShippingRateQuery, TrackingResult } from './contracts/shipping-provider.interface';
 import { ShippingProviderRegistry } from './registry/shipping-provider.registry';
+
+export type AutoShipmentTrigger =
+  | 'ORDER_COD'
+  | 'PAYMENT_PAID'
+  | 'BANK_TRANSFER_APPROVED'
+  | 'ORDER_CONFIRMED';
+
+export interface AutoShipmentOutcome {
+  created: boolean;
+  skipped?: boolean;
+  alreadyExists?: boolean;
+  shipmentId?: string;
+  trackingNumber?: string | null;
+  mode?: 'test' | 'live' | null;
+  reason?: string;
+}
 
 const ALLOWED_CARRIER_KEYS = new Set(['aramex', 'smsa', 'dhl', 'spl', 'redbox', 'manual']);
 
@@ -106,6 +123,8 @@ function mapShippingToOrderSync(shippingStatus: ShippingStatus, carrierName = ''
  */
 @Injectable()
 export class ShippingService {
+  private readonly logger = new Logger(ShippingService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly registry: ShippingProviderRegistry,
@@ -135,6 +154,23 @@ export class ShippingService {
     return options;
   }
 
+  private extractSnapObject(snap: unknown): Record<string, unknown> {
+    return snap && typeof snap === 'object' && !Array.isArray(snap)
+      ? (snap as Record<string, unknown>)
+      : {};
+  }
+
+  private extractLabelUrl(snap: unknown): string | null {
+    const obj = this.extractSnapObject(snap);
+    if (typeof obj.labelUrl === 'string' && obj.labelUrl.trim()) return obj.labelUrl.trim();
+    const meta = obj.aramexShipment;
+    if (meta && typeof meta === 'object' && typeof (meta as { labelUrl?: unknown }).labelUrl === 'string') {
+      const val = (meta as { labelUrl: string }).labelUrl.trim();
+      return val || null;
+    }
+    return null;
+  }
+
   async createManualShipment(input: {
     orderId: string;
     methodId?: string;
@@ -143,15 +179,40 @@ export class ShippingService {
     carrierName: string;
     trackingNumber?: string;
     deliveryNotes?: string;
+    autoCreated?: boolean;
     actorId: string;
   }) {
     const order = await this.prisma.order.findUnique({
       where: { id: input.orderId },
-      select: { id: true, orderStatus: true, shippingStatus: true, shippingAddressSnap: true },
+      select: {
+        id: true,
+        orderStatus: true,
+        shippingStatus: true,
+        shippingAddressSnap: true,
+        shipments: {
+          include: { trackingEvents: { orderBy: { occurredAt: 'desc' } } },
+          orderBy: { createdAt: 'desc' },
+        },
+      },
     });
     if (!order) throw new NotFoundException('Order not found');
 
     const adapterKey = (input.providerKey ?? input.carrierKey ?? 'manual').trim().toLowerCase();
+    const existingWithTracking = order.shipments.find((s) => Boolean(s.trackingNumber?.trim()));
+    if (existingWithTracking) {
+      const matchesCarrier =
+        input.autoCreated ||
+        existingWithTracking.carrierName.toLowerCase().includes(adapterKey) ||
+        adapterKey === 'manual';
+      if (matchesCarrier) {
+        return {
+          ...existingWithTracking,
+          labelUrl: this.extractLabelUrl(order.shippingAddressSnap),
+          alreadyExists: true,
+        };
+      }
+    }
+
     const adapter = this.registry.getAdapter(adapterKey);
     const createdResult = await adapter.createShipment({
       orderId: input.orderId,
@@ -159,17 +220,40 @@ export class ShippingService {
       carrierName: input.carrierName,
       trackingNumber: input.trackingNumber,
       deliveryNotes: input.deliveryNotes,
+      autoCreated: input.autoCreated,
     });
 
     const now = new Date();
     const sync = mapShippingToOrderSync(createdResult.status, createdResult.carrierName);
-    const prevSnap =
-      order.shippingAddressSnap && typeof order.shippingAddressSnap === 'object'
-        ? (order.shippingAddressSnap as Record<string, unknown>)
-        : {};
+    const prevSnap = this.extractSnapObject(order.shippingAddressSnap);
+    const nextSnap: Record<string, unknown> = {
+      ...prevSnap,
+      stageStatus: sync.displayStatus,
+      carrierName: createdResult.carrierName,
+      ...(input.carrierKey ? { carrierKey: input.carrierKey } : {}),
+      ...(createdResult.labelUrl ? { labelUrl: createdResult.labelUrl } : {}),
+      aramexAutoError: null,
+      ...(adapterKey === 'aramex'
+        ? {
+            aramexShipment: {
+              trackingNumber: createdResult.trackingNumber ?? null,
+              externalShipmentId: createdResult.externalShipmentId ?? null,
+              labelUrl: createdResult.labelUrl ?? null,
+              mode: createdResult.mode ?? null,
+              productGroup: createdResult.productGroup ?? null,
+              productType: createdResult.productType ?? null,
+              weightKg: createdResult.weightKg ?? null,
+              numberOfPieces: createdResult.numberOfPieces ?? null,
+              autoCreated: Boolean(input.autoCreated),
+              warnings: createdResult.warnings ?? [],
+              createdAt: now.toISOString(),
+            },
+          }
+        : {}),
+    };
 
-    return this.prisma.$transaction(async (tx) => {
-      const shipment = await tx.shipment.create({
+    const shipment = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.shipment.create({
         data: {
           orderId: input.orderId,
           methodId: input.methodId ?? null,
@@ -185,7 +269,9 @@ export class ShippingService {
               description:
                 createdResult.status === 'SHIPPED'
                   ? `تم تسليم الطلب لشركة الشحن ${createdResult.carrierName}`
-                  : 'الطلب جاهز للشحن',
+                  : input.autoCreated
+                    ? `تم إنشاء بوليصة ${createdResult.carrierName} تلقائياً`
+                    : 'الطلب جاهز للشحن',
               occurredAt: now,
             },
           },
@@ -193,38 +279,185 @@ export class ShippingService {
         include: { trackingEvents: true },
       });
 
-      if (order.shippingStatus !== createdResult.status) {
-        await tx.order.update({
-          where: { id: input.orderId },
-          data: {
-            shippingStatus: createdResult.status,
-            ...(sync.orderStatus &&
-            order.orderStatus !== 'CANCELLED' &&
-            order.orderStatus !== 'RETURNED'
-              ? { orderStatus: sync.orderStatus }
-              : {}),
-            shippingAddressSnap: {
-              ...prevSnap,
-              stageStatus: sync.displayStatus,
-              carrierName: createdResult.carrierName,
-              ...(input.carrierKey ? { carrierKey: input.carrierKey } : {}),
-            } as Prisma.InputJsonValue,
-          },
-        });
+      const statusChanged = order.shippingStatus !== createdResult.status;
+      await tx.order.update({
+        where: { id: input.orderId },
+        data: {
+          shippingStatus: statusChanged ? createdResult.status : order.shippingStatus,
+          ...(statusChanged &&
+          sync.orderStatus &&
+          order.orderStatus !== 'CANCELLED' &&
+          order.orderStatus !== 'RETURNED'
+            ? { orderStatus: sync.orderStatus }
+            : {}),
+          shippingAddressSnap: nextSnap as Prisma.InputJsonValue,
+        },
+      });
+
+      if (statusChanged) {
         await tx.orderStatusHistory.create({
           data: {
             orderId: input.orderId,
             domain: 'SHIPPING',
             fromStatus: order.shippingStatus,
             toStatus: createdResult.status,
-            note: sync.noteAr,
+            note: input.autoCreated
+              ? `تم إنشاء شحنة ${createdResult.carrierName} تلقائياً (${createdResult.trackingNumber ?? ''})`
+              : sync.noteAr,
             actorId: input.actorId,
           },
         });
       }
 
-      return shipment;
+      return created;
     });
+
+    return {
+      ...shipment,
+      labelUrl: createdResult.labelUrl ?? null,
+      mode: createdResult.mode ?? null,
+      productGroup: createdResult.productGroup ?? null,
+      productType: createdResult.productType ?? null,
+      weightKg: createdResult.weightKg ?? null,
+      numberOfPieces: createdResult.numberOfPieces ?? null,
+      warnings: createdResult.warnings ?? [],
+      alreadyExists: false,
+    };
+  }
+
+  /**
+   * Idempotent automated Aramex shipment creation triggered strictly OUTSIDE DB transactions.
+   * Never throws so order checkout, payment webhooks, and bank transfer approvals always commit safely.
+   */
+  async autoCreateAramexShipmentForOrder(
+    orderId: string,
+    trigger: AutoShipmentTrigger,
+    actorId = 'SYSTEM_AUTO_SHIPPING',
+  ): Promise<AutoShipmentOutcome> {
+    try {
+      const order = await this.prisma.order.findUnique({
+        where: { id: orderId },
+        select: {
+          id: true,
+          orderNumber: true,
+          countryCode: true,
+          orderStatus: true,
+          shippingStatus: true,
+          shippingAddressSnap: true,
+          shipments: {
+            orderBy: { createdAt: 'desc' },
+            select: { id: true, trackingNumber: true },
+          },
+        },
+      });
+
+      if (!order) {
+        return { created: false, skipped: true, reason: 'Order not found' };
+      }
+      if (order.orderStatus === 'CANCELLED' || order.orderStatus === 'RETURNED') {
+        return { created: false, skipped: true, reason: `Order status is ${order.orderStatus}` };
+      }
+
+      const snap = this.extractSnapObject(order.shippingAddressSnap);
+      const shippingMode = String(snap.shippingMode ?? '').trim().toLowerCase();
+      const carrierKey = String(snap.carrierKey ?? '').trim().toLowerCase();
+      if (snap.requiresShipping === 'false' || shippingMode !== 'carrier' || carrierKey !== 'aramex') {
+        return { created: false, skipped: true, reason: 'Order is not assigned to Aramex carrier' };
+      }
+
+      const existing = order.shipments.find((s) => Boolean(s.trackingNumber?.trim()));
+      if (existing) {
+        return {
+          created: false,
+          skipped: true,
+          alreadyExists: true,
+          shipmentId: existing.id,
+          trackingNumber: existing.trackingNumber,
+          reason: 'Shipment already exists for this order',
+        };
+      }
+
+      const countryCode = order.countryCode.trim().toUpperCase() || 'SA';
+      const settingKey = countryCode === 'SA' ? 'shipping_config' : `shipping_config_${countryCode}`;
+      const setting = await this.prisma.storeSetting.findUnique({
+        where: { key: settingKey },
+        select: { value: true },
+      });
+      const raw = (setting?.value ?? {}) as {
+        carriers?: Array<{ key?: string; enabled?: boolean; mode?: string }>;
+        aramexSettings?: {
+          automation?: {
+            autoCreateOnPaid?: boolean;
+            autoCreateOnConfirm?: boolean;
+            autoCreateOnCod?: boolean;
+          };
+        };
+      };
+      const carrierCfg = raw.carriers?.find((c) => c.key?.toLowerCase() === 'aramex');
+      if (!carrierCfg?.enabled) {
+        return { created: false, skipped: true, reason: 'Aramex carrier is disabled' };
+      }
+
+      const automation = raw.aramexSettings?.automation ?? {};
+      const triggerEnabled =
+        trigger === 'ORDER_COD'
+          ? automation.autoCreateOnCod !== false
+          : trigger === 'PAYMENT_PAID' || trigger === 'BANK_TRANSFER_APPROVED'
+            ? automation.autoCreateOnPaid !== false
+            : automation.autoCreateOnConfirm !== false;
+
+      if (!triggerEnabled) {
+        return { created: false, skipped: true, reason: `Automation disabled for trigger ${trigger}` };
+      }
+
+      const created = await this.createManualShipment({
+        orderId: order.id,
+        carrierKey: 'aramex',
+        providerKey: 'aramex',
+        carrierName: 'Aramex',
+        autoCreated: true,
+        actorId,
+      });
+
+      return {
+        created: !created.alreadyExists,
+        alreadyExists: Boolean(created.alreadyExists),
+        shipmentId: created.id,
+        trackingNumber: created.trackingNumber,
+        mode: carrierCfg.mode === 'live' ? 'live' : 'test',
+      };
+    } catch (err) {
+      const safeMessage =
+        err instanceof Error ? err.message.slice(0, 300) : 'Automatic Aramex shipment creation failed';
+      this.logger.warn(
+        `Auto Aramex shipment failed for order ${orderId} (${trigger}): ${safeMessage}`,
+      );
+      try {
+        const current = await this.prisma.order.findUnique({
+          where: { id: orderId },
+          select: { shippingAddressSnap: true },
+        });
+        if (current) {
+          const prevSnap = this.extractSnapObject(current.shippingAddressSnap);
+          await this.prisma.order.update({
+            where: { id: orderId },
+            data: {
+              shippingAddressSnap: {
+                ...prevSnap,
+                aramexAutoError: {
+                  trigger,
+                  message: safeMessage,
+                  occurredAt: new Date().toISOString(),
+                },
+              } as Prisma.InputJsonValue,
+            },
+          });
+        }
+      } catch {
+        // Best-effort diagnostic update only
+      }
+      return { created: false, skipped: false, reason: safeMessage };
+    }
   }
 
   async updateShipmentStatus(input: {
@@ -433,7 +666,10 @@ export class ShippingService {
   }
 
   async syncShipmentStatus(shipmentId: string, actorId: string) {
-    const shipment = await this.prisma.shipment.findUnique({ where: { id: shipmentId } });
+    const shipment = await this.prisma.shipment.findUnique({
+      where: { id: shipmentId },
+      include: { trackingEvents: { orderBy: { occurredAt: 'desc' }, take: 1 } },
+    });
     if (!shipment) throw new NotFoundException('Shipment not found');
     if (!shipment.trackingNumber) {
       throw new BadRequestException('Shipment does not have a tracking number yet');
@@ -442,12 +678,27 @@ export class ShippingService {
     const tracked = await this.trackByNumber(shipment.trackingNumber);
     const normalized = normalizeCarrierStatus(tracked.status, shipment.carrierName);
     const latestEvent = tracked.events[0];
+    const nextDescription = latestEvent?.description || normalized.noteAr;
+    const prevEvent = shipment.trackingEvents[0];
+
+    if (
+      prevEvent &&
+      shipment.status === normalized.shippingStatus &&
+      prevEvent.description === nextDescription
+    ) {
+      return {
+        shipment,
+        displayStatus: normalized.displayStatus,
+        shippingStatus: shipment.status,
+        unchanged: true,
+      };
+    }
 
     const updated = await this.updateShipmentStatus({
       shipmentId: shipment.id,
       nextStatus: normalized.shippingStatus,
       location: latestEvent?.location ?? undefined,
-      description: latestEvent?.description || normalized.noteAr,
+      description: nextDescription,
       actorId,
       allowAnyCarrierTransition: true,
     });
@@ -456,7 +707,59 @@ export class ShippingService {
       shipment: updated,
       displayStatus: normalized.displayStatus,
       shippingStatus: updated.status,
+      unchanged: false,
     };
+  }
+
+  async syncAllActiveAramexShipments(actorId: string) {
+    const activeShipments = await this.prisma.shipment.findMany({
+      where: {
+        trackingNumber: { not: null },
+        status: { notIn: ['DELIVERED', 'RETURNED'] },
+        carrierName: { contains: 'aramex', mode: 'insensitive' },
+      },
+      select: { id: true, orderId: true, trackingNumber: true },
+      orderBy: { updatedAt: 'asc' },
+      take: 50,
+    });
+
+    let synced = 0;
+    let failed = 0;
+    const results: Array<{
+      shipmentId: string;
+      orderId: string;
+      trackingNumber: string | null;
+      ok: boolean;
+      shippingStatus?: ShippingStatus;
+      unchanged?: boolean;
+      error?: string;
+    }> = [];
+
+    for (const s of activeShipments) {
+      try {
+        const res = await this.syncShipmentStatus(s.id, actorId);
+        synced += 1;
+        results.push({
+          shipmentId: s.id,
+          orderId: s.orderId,
+          trackingNumber: s.trackingNumber,
+          ok: true,
+          shippingStatus: res.shippingStatus,
+          unchanged: res.unchanged,
+        });
+      } catch (err) {
+        failed += 1;
+        results.push({
+          shipmentId: s.id,
+          orderId: s.orderId,
+          trackingNumber: s.trackingNumber,
+          ok: false,
+          error: err instanceof Error ? err.message : 'Sync failed',
+        });
+      }
+    }
+
+    return { total: activeShipments.length, synced, failed, results };
   }
 
   async simulateCarrierOrderStatus(params: {

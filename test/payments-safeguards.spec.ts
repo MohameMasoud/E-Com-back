@@ -3,6 +3,7 @@ import { Prisma } from '@prisma/client';
 import { PaymentsService } from '../src/modules/payments/payments.service';
 import type { PaymentProviderRegistry } from '../src/modules/payments/registry/payment-provider.registry';
 import type { InventoryService } from '../src/modules/inventory/inventory.service';
+import type { ShippingService } from '../src/modules/shipping/shipping.service';
 import type { PrismaService } from '../src/database/prisma.service';
 
 describe('PaymentsService Integration Safeguards (Phase 8 Unit Suite)', () => {
@@ -29,7 +30,16 @@ describe('PaymentsService Integration Safeguards (Phase 8 Unit Suite)', () => {
       releaseReservedStock: jest.fn(),
     } as unknown as InventoryService;
 
-    return { service: new PaymentsService(prisma, registry, inventoryService), prisma, registry };
+    const shippingService = {
+      autoCreateAramexShipmentForOrder: jest.fn().mockResolvedValue({ created: false, skipped: true }),
+    } as unknown as ShippingService;
+
+    return {
+      service: new PaymentsService(prisma, registry, inventoryService, shippingService),
+      prisma,
+      registry,
+      shippingService,
+    };
   };
 
   it('returns consistent { payment, redirectUrl } shape on idempotent retry', async () => {

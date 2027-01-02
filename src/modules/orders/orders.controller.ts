@@ -146,6 +146,32 @@ function extractReceiptUrl(snap: unknown): string | null {
   return null;
 }
 
+function extractAramexAdminMeta(snap: unknown): {
+  labelUrl: string | null;
+  aramexShipment: Record<string, unknown> | null;
+  aramexAutoError: Record<string, unknown> | null;
+} {
+  if (!snap || typeof snap !== 'object' || Array.isArray(snap)) {
+    return { labelUrl: null, aramexShipment: null, aramexAutoError: null };
+  }
+  const obj = snap as Record<string, unknown>;
+  const aramexShipment =
+    obj.aramexShipment && typeof obj.aramexShipment === 'object' && !Array.isArray(obj.aramexShipment)
+      ? (obj.aramexShipment as Record<string, unknown>)
+      : null;
+  const labelUrl =
+    typeof obj.labelUrl === 'string' && obj.labelUrl.trim()
+      ? obj.labelUrl.trim()
+      : aramexShipment && typeof aramexShipment.labelUrl === 'string' && aramexShipment.labelUrl.trim()
+        ? aramexShipment.labelUrl.trim()
+        : null;
+  const aramexAutoError =
+    obj.aramexAutoError && typeof obj.aramexAutoError === 'object' && !Array.isArray(obj.aramexAutoError)
+      ? (obj.aramexAutoError as Record<string, unknown>)
+      : null;
+  return { labelUrl, aramexShipment, aramexAutoError };
+}
+
 class OrderLineItemInputDto {
   @ApiProperty({ example: 'OUD-001' }) @IsString() sku!: string;
   @ApiProperty({ example: 1 }) @IsInt() @Min(1) qty!: number;
@@ -166,6 +192,9 @@ class CreateOrderDto {
   countryCode?: 'SA' | 'EG';
   @ApiPropertyOptional({ example: 'Riyadh' }) @IsOptional() @IsString() city?: string;
   @ApiPropertyOptional({ example: 'King Fahd Rd, Bldg 12' }) @IsOptional() @IsString() address?: string;
+  @ApiPropertyOptional({ example: 'Al Olaya' }) @IsOptional() @IsString() @MaxLength(120) district?: string;
+  @ApiPropertyOptional({ example: 'Riyadh Region' }) @IsOptional() @IsString() @MaxLength(120) region?: string;
+  @ApiPropertyOptional({ example: '12211' }) @IsOptional() @IsString() @MaxLength(20) postalCode?: string;
   @ApiPropertyOptional({ example: 'cod' }) @IsOptional() @IsString() paymentMethodKey?: string;
   @ApiPropertyOptional({ enum: ['manual', 'carrier', 'none'] })
   @IsOptional()
@@ -319,6 +348,9 @@ export class OrdersController {
         countryCode: dto.countryCode ?? 'SA',
         city: dto.city?.trim() || '',
         address: dto.address?.trim() || '',
+        district: dto.district?.trim(),
+        region: dto.region?.trim(),
+        postalCode: dto.postalCode?.trim(),
         paymentMethodKey: dto.paymentMethodKey,
         shippingMode: dto.shippingMode,
         carrierKey: dto.carrierKey,
@@ -397,6 +429,7 @@ export class OrdersController {
       success: true,
       data: data.map((order) => ({
         ...order,
+        ...extractAramexAdminMeta(order.shippingAddressSnap),
         displayStatus: resolveOrderDisplayStatus(order),
         bankTransferReceipt: extractReceiptUrl(order.shippingAddressSnap),
         timeline: order.statusHistory,
@@ -426,6 +459,7 @@ export class OrdersController {
       success: true,
       data: {
         ...order,
+        ...(isAdmin ? extractAramexAdminMeta(order.shippingAddressSnap) : {}),
         displayStatus: resolveOrderDisplayStatus(order),
         bankTransferReceipt: extractReceiptUrl(order.shippingAddressSnap),
         timeline: order.statusHistory,

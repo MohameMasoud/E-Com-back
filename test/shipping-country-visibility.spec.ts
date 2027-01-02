@@ -1,5 +1,9 @@
 import { BadRequestException } from '@nestjs/common';
-import { ShippingConfigService, type ShippingConfigAdmin } from '../src/modules/shipping/shipping-config.service';
+import {
+  defaultAramexSettings,
+  ShippingConfigService,
+  type ShippingConfigAdmin,
+} from '../src/modules/shipping/shipping-config.service';
 import type { PrismaService } from '../src/database/prisma.service';
 
 describe('Shipping country visibility', () => {
@@ -51,6 +55,7 @@ describe('Shipping country visibility', () => {
           validatedAt: null,
         },
       ],
+      aramexSettings: defaultAramexSettings('EG'),
     } satisfies ShippingConfigAdmin);
 
     const result = await service.getPublicConfig('EG');

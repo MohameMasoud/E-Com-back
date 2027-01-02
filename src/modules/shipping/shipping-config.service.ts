@@ -15,6 +15,51 @@ import type { BaseCarrierShippingAdapter } from './providers/carriers/base-carri
 
 export type ShippingPlatformMode = 'manual' | 'carrier' | 'hybrid';
 export type CarrierMode = 'test' | 'live';
+export type AramexProductGroupMode = 'AUTO' | 'DOM' | 'EXP';
+
+export interface AramexSenderSettings {
+  name: string;
+  company: string;
+  phone: string;
+  phone2: string;
+  email: string;
+  countryCode: string;
+  state: string;
+  city: string;
+  line1: string;
+  line2: string;
+  postcode: string;
+  pickupLocation: string;
+}
+
+export interface AramexPackageSettings {
+  lengthCm: number;
+  widthCm: number;
+  heightCm: number;
+  weightKg: number;
+  descriptionOfGoods: string;
+  productGroup: AramexProductGroupMode;
+  productType: string;
+}
+
+export interface AramexAutomationSettings {
+  autoCreateOnPaid: boolean;
+  autoCreateOnConfirm: boolean;
+  autoCreateOnCod: boolean;
+  useLiveRates: boolean;
+}
+
+export interface AramexSettings {
+  sender: AramexSenderSettings;
+  package: AramexPackageSettings;
+  automation: AramexAutomationSettings;
+}
+
+export interface AramexSettingsUpdateInput {
+  sender?: Partial<AramexSenderSettings>;
+  package?: Partial<AramexPackageSettings>;
+  automation?: Partial<AramexAutomationSettings>;
+}
 
 export interface ManualShippingConfig {
   enabled: boolean;
@@ -58,6 +103,7 @@ export interface ShippingConfigAdmin {
   mode: ShippingPlatformMode;
   manual: ManualShippingConfig;
   carriers: AdminCarrierConfig[];
+  aramexSettings: AramexSettings;
 }
 
 const SETTING_KEY = 'shipping_config';
@@ -94,6 +140,117 @@ const DEFAULT_CARRIERS: StoredCarrierConfig[] = [
   },
 ];
 
+export function defaultAramexSettings(countryCode = 'SA'): AramexSettings {
+  const normalizedCountry = countryCode.trim().toUpperCase() || 'SA';
+  return {
+    sender: {
+      name: '',
+      company: '',
+      phone: '',
+      phone2: '',
+      email: '',
+      countryCode: normalizedCountry,
+      state: '',
+      city: '',
+      line1: '',
+      line2: '',
+      postcode: '',
+      pickupLocation: '',
+    },
+    package: {
+      lengthCm: 20,
+      widthCm: 20,
+      heightCm: 20,
+      weightKg: 1,
+      descriptionOfGoods: 'Online store order',
+      productGroup: 'AUTO',
+      productType: '',
+    },
+    automation: {
+      autoCreateOnPaid: true,
+      autoCreateOnConfirm: true,
+      autoCreateOnCod: true,
+      useLiveRates: false,
+    },
+  };
+}
+
+function normalizeNonNegativeNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(0, value) : fallback;
+}
+
+function normalizeString(value: unknown, fallback: string): string {
+  return typeof value === 'string' ? value.trim() : fallback;
+}
+
+function mergeAramexSettings(
+  base: AramexSettings,
+  patch?: AramexSettingsUpdateInput | Partial<Record<string, unknown>> | null,
+): AramexSettings {
+  const raw = (patch ?? {}) as AramexSettingsUpdateInput;
+  const senderPatch = (raw.sender ?? {}) as Partial<AramexSenderSettings>;
+  const pkgPatch = (raw.package ?? {}) as Partial<AramexPackageSettings>;
+  const autoPatch = (raw.automation ?? {}) as Partial<AramexAutomationSettings>;
+
+  const rawProductGroup =
+    typeof pkgPatch.productGroup === 'string' ? pkgPatch.productGroup.trim().toUpperCase() : undefined;
+  const productGroup: AramexProductGroupMode =
+    rawProductGroup === 'DOM' || rawProductGroup === 'EXP' || rawProductGroup === 'AUTO'
+      ? rawProductGroup
+      : base.package.productGroup;
+
+  const senderCountryRaw = normalizeString(senderPatch.countryCode, base.sender.countryCode).toUpperCase();
+  const senderCountryCode = /^[A-Z]{2}$/.test(senderCountryRaw)
+    ? senderCountryRaw
+    : base.sender.countryCode;
+
+  return {
+    sender: {
+      name: normalizeString(senderPatch.name, base.sender.name),
+      company: normalizeString(senderPatch.company, base.sender.company),
+      phone: normalizeString(senderPatch.phone, base.sender.phone),
+      phone2: normalizeString(senderPatch.phone2, base.sender.phone2),
+      email: normalizeString(senderPatch.email, base.sender.email),
+      countryCode: senderCountryCode,
+      state: normalizeString(senderPatch.state, base.sender.state),
+      city: normalizeString(senderPatch.city, base.sender.city),
+      line1: normalizeString(senderPatch.line1, base.sender.line1),
+      line2: normalizeString(senderPatch.line2, base.sender.line2),
+      postcode: normalizeString(senderPatch.postcode, base.sender.postcode),
+      pickupLocation: normalizeString(senderPatch.pickupLocation, base.sender.pickupLocation),
+    },
+    package: {
+      lengthCm: normalizeNonNegativeNumber(pkgPatch.lengthCm, base.package.lengthCm),
+      widthCm: normalizeNonNegativeNumber(pkgPatch.widthCm, base.package.widthCm),
+      heightCm: normalizeNonNegativeNumber(pkgPatch.heightCm, base.package.heightCm),
+      weightKg: normalizeNonNegativeNumber(pkgPatch.weightKg, base.package.weightKg),
+      descriptionOfGoods:
+        normalizeString(pkgPatch.descriptionOfGoods, base.package.descriptionOfGoods) ||
+        base.package.descriptionOfGoods,
+      productGroup,
+      productType: normalizeString(pkgPatch.productType, base.package.productType).toUpperCase(),
+    },
+    automation: {
+      autoCreateOnPaid:
+        typeof autoPatch.autoCreateOnPaid === 'boolean'
+          ? autoPatch.autoCreateOnPaid
+          : base.automation.autoCreateOnPaid,
+      autoCreateOnConfirm:
+        typeof autoPatch.autoCreateOnConfirm === 'boolean'
+          ? autoPatch.autoCreateOnConfirm
+          : base.automation.autoCreateOnConfirm,
+      autoCreateOnCod:
+        typeof autoPatch.autoCreateOnCod === 'boolean'
+          ? autoPatch.autoCreateOnCod
+          : base.automation.autoCreateOnCod,
+      useLiveRates:
+        typeof autoPatch.useLiveRates === 'boolean'
+          ? autoPatch.useLiveRates
+          : base.automation.useLiveRates,
+    },
+  };
+}
+
 @Injectable()
 export class ShippingConfigService {
   private readonly carrierAdapters: Map<string, BaseCarrierShippingAdapter>;
@@ -129,9 +286,11 @@ export class ShippingConfigService {
     mode: ShippingPlatformMode;
     manual: ManualShippingConfig;
     carriers: StoredCarrierConfig[];
+    aramexSettings: AramexSettings;
   }> {
+    const normalizedCountry = countryCode.trim().toUpperCase();
     const setting = await this.prisma.storeSetting.findUnique({
-      where: { key: getSettingKey(countryCode) },
+      where: { key: getSettingKey(normalizedCountry) },
       select: { value: true },
     });
 
@@ -139,29 +298,30 @@ export class ShippingConfigService {
       mode?: unknown;
       manual?: Partial<ManualShippingConfig>;
       carriers?: Array<Partial<StoredCarrierConfig>>;
+      aramexSettings?: AramexSettingsUpdateInput;
     };
 
     const mode: ShippingPlatformMode =
       raw.mode === 'carrier' || raw.mode === 'hybrid' || raw.mode === 'manual'
         ? raw.mode
-        : countryCode.toUpperCase() === 'EG' && !setting
+        : normalizedCountry === 'EG' && !setting
           ? 'carrier'
           : 'manual';
 
     const manual: ManualShippingConfig = {
       enabled:
         raw.manual?.enabled ??
-        (countryCode.toUpperCase() === 'EG' && !setting ? false : DEFAULT_MANUAL_CONFIG.enabled),
+        (normalizedCountry === 'EG' && !setting ? false : DEFAULT_MANUAL_CONFIG.enabled),
       labelAr:
         raw.manual?.labelAr?.trim() ||
-        (countryCode.toUpperCase() === 'EG' ? 'شحن قياسي داخل مصر' : DEFAULT_MANUAL_CONFIG.labelAr),
+        (normalizedCountry === 'EG' ? 'شحن قياسي داخل مصر' : DEFAULT_MANUAL_CONFIG.labelAr),
       labelEn:
         raw.manual?.labelEn?.trim() ||
-        (countryCode.toUpperCase() === 'EG' ? 'Standard Egypt Shipping' : DEFAULT_MANUAL_CONFIG.labelEn),
+        (normalizedCountry === 'EG' ? 'Standard Egypt Shipping' : DEFAULT_MANUAL_CONFIG.labelEn),
       flatRate:
         typeof raw.manual?.flatRate === 'number' && Number.isFinite(raw.manual.flatRate)
           ? Math.max(0, raw.manual.flatRate)
-          : countryCode.toUpperCase() === 'EG' && !setting
+          : normalizedCountry === 'EG' && !setting
             ? 0
             : DEFAULT_MANUAL_CONFIG.flatRate,
       freeShippingThreshold:
@@ -170,7 +330,7 @@ export class ShippingConfigService {
           : typeof raw.manual?.freeShippingThreshold === 'number' &&
               Number.isFinite(raw.manual.freeShippingThreshold)
             ? Math.max(0, raw.manual.freeShippingThreshold)
-            : countryCode.toUpperCase() === 'EG' && !setting
+            : normalizedCountry === 'EG' && !setting
               ? null
               : DEFAULT_MANUAL_CONFIG.freeShippingThreshold,
       estimatedDaysMin:
@@ -205,7 +365,7 @@ export class ShippingConfigService {
         flatRate:
           typeof saved?.flatRate === 'number' && Number.isFinite(saved.flatRate)
             ? Math.max(0, saved.flatRate)
-            : countryCode.toUpperCase() === 'EG' && !setting
+            : normalizedCountry === 'EG' && !setting
               ? 0
               : def.flatRate,
         freeShippingThreshold:
@@ -214,7 +374,7 @@ export class ShippingConfigService {
             : typeof saved?.freeShippingThreshold === 'number' &&
                 Number.isFinite(saved.freeShippingThreshold)
               ? Math.max(0, saved.freeShippingThreshold)
-              : countryCode.toUpperCase() === 'EG' && !setting
+              : normalizedCountry === 'EG' && !setting
                 ? null
                 : def.freeShippingThreshold,
         estimatedDaysMin:
@@ -228,7 +388,25 @@ export class ShippingConfigService {
       };
     });
 
-    return { mode, manual, carriers };
+    const aramexSettings = mergeAramexSettings(
+      defaultAramexSettings(normalizedCountry),
+      raw.aramexSettings,
+    );
+
+    return { mode, manual, carriers, aramexSettings };
+  }
+
+  async getAramexSettings(countryCode = 'SA'): Promise<AramexSettings> {
+    const raw = await this.readRaw(countryCode);
+    return raw.aramexSettings;
+  }
+
+  async updateAramexSettings(
+    input: AramexSettingsUpdateInput,
+    countryCode = 'SA',
+  ): Promise<AramexSettings> {
+    const updated = await this.updateConfig({ aramexSettings: input }, countryCode);
+    return updated.aramexSettings;
   }
 
   async getAdminConfig(countryCode = 'SA'): Promise<ShippingConfigAdmin> {
@@ -255,6 +433,7 @@ export class ShippingConfigService {
       mode: raw.mode,
       manual: raw.manual,
       carriers,
+      aramexSettings: raw.aramexSettings,
     };
   }
 
@@ -268,7 +447,7 @@ export class ShippingConfigService {
 
   /**
    * Public storefront endpoint:
-   * Returns enabled configured carriers (both live and test mode include mode flag for storefront badge).
+   * Returns enabled configured carriers (without any sender contact info or credentials).
    */
   async getPublicConfig(countryCode = 'SA'): Promise<ShippingConfigPublic> {
     const normalizedCountryCode = countryCode.trim().toUpperCase();
@@ -343,6 +522,7 @@ export class ShippingConfigService {
       nameAr?: string;
       nameEn?: string;
     }>;
+    aramexSettings?: AramexSettingsUpdateInput;
   }, countryCode = 'SA'): Promise<ShippingConfigAdmin> {
     const normalizedCountryCode = countryCode.trim().toUpperCase();
     const country = await this.prisma.country.findUnique({
@@ -425,6 +605,10 @@ export class ShippingConfigService {
       if (firstEnabled) firstEnabled.isDefault = true;
     }
 
+    const nextAramexSettings = input.aramexSettings
+      ? mergeAramexSettings(current.aramexSettings, input.aramexSettings)
+      : current.aramexSettings;
+
     const enabledCarriers = nextMode === 'manual' ? [] : nextCarriers.filter((carrier) => carrier.enabled);
     const enabledShippingProviders: string[] = enabledCarriers.map((carrier) => carrier.key);
     if (
@@ -435,27 +619,26 @@ export class ShippingConfigService {
       enabledShippingProviders.push('manual');
     }
 
+    const valuePayload = {
+      mode: nextMode,
+      manual: nextManual,
+      carriers: nextCarriers,
+      aramexSettings: nextAramexSettings,
+    } as unknown as Prisma.InputJsonValue;
+
     await this.prisma.$transaction([
       this.prisma.storeSetting.upsert({
         where: { key: settingKey },
         update: {
-          value: {
-            mode: nextMode,
-            manual: nextManual,
-            carriers: nextCarriers,
-          } as unknown as Prisma.InputJsonValue,
+          value: valuePayload,
           isPublic: false,
-          description: 'Shipping mode, manual settings, and multi-carrier configuration (non-secret)',
+          description: 'Shipping mode, manual settings, Aramex sender/automation settings, and carrier configuration (non-secret)',
         },
         create: {
           key: settingKey,
-          value: {
-            mode: nextMode,
-            manual: nextManual,
-            carriers: nextCarriers,
-          } as unknown as Prisma.InputJsonValue,
+          value: valuePayload,
           isPublic: false,
-          description: 'Shipping mode, manual settings, and multi-carrier configuration (non-secret)',
+          description: 'Shipping mode, manual settings, Aramex sender/automation settings, and carrier configuration (non-secret)',
         },
       }),
       this.prisma.country.update({
@@ -473,15 +656,19 @@ export class ShippingConfigService {
     keyRaw: string,
     encryptedEnvelope: EncryptedEnvelopeInput | string,
     mode?: CarrierMode,
+    countryCode = 'SA',
   ) {
     const adapter = this.getAdapterOrThrow(keyRaw);
     const credentials = this.vault.decryptEnvelope(encryptedEnvelope);
     const meta = await this.vault.saveEncryptedCredentials('shipping', adapter.providerKey, credentials);
 
     if (mode) {
-      await this.updateConfig({
-        carriers: [{ key: adapter.providerKey, mode }],
-      });
+      await this.updateConfig(
+        {
+          carriers: [{ key: adapter.providerKey, mode }],
+        },
+        countryCode,
+      );
     }
 
     return {
@@ -494,12 +681,30 @@ export class ShippingConfigService {
     };
   }
 
-  async validateCarrierCredentials(keyRaw: string) {
+  async validateCarrierCredentials(keyRaw: string, countryCode = 'SA') {
     const adapter = this.getAdapterOrThrow(keyRaw);
-    const admin = await this.getAdminConfig();
+    const normalizedCountry = countryCode.trim().toUpperCase() || 'SA';
+    const admin = await this.getAdminConfig(normalizedCountry);
     const carrier = admin.carriers.find((c) => c.key === adapter.providerKey)!;
     const stored = await this.vault.getDecryptedCredentials('shipping', adapter.providerKey);
     const envConfigured = adapter.isConfiguredOnBackend();
+    const maskedKeyHints = stored ? this.vault.maskCredentialsMap(stored) : carrier.maskedKeyHints;
+
+    if (typeof adapter.validateConnection === 'function') {
+      const check = await adapter.validateConnection(normalizedCountry);
+      const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
+        validationStatus: check.ok ? 'VALID' : 'INVALID',
+        validationMessage: check.message,
+        maskedKeyHints,
+      });
+      return {
+        key: adapter.providerKey,
+        configuredOnBackend: Boolean(stored || envConfigured),
+        mode: carrier.mode,
+        missingFields: check.missingFields ?? [],
+        ...meta,
+      };
+    }
 
     if (!stored && !envConfigured) {
       const meta = await this.vault.setValidationMeta('shipping', adapter.providerKey, {
@@ -515,7 +720,6 @@ export class ShippingConfigService {
       };
     }
 
-    const maskedKeyHints = stored ? this.vault.maskCredentialsMap(stored) : carrier.maskedKeyHints;
     const requiredKeys = adapter.metadata.requiredEnvKeys;
     const minFields =
       carrier.mode === 'test' ? 1 : Math.min(2, requiredKeys.length);

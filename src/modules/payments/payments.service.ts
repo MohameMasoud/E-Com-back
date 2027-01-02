@@ -8,6 +8,7 @@ import { PaymentStatus, Prisma } from '@prisma/client';
 import { createHash, timingSafeEqual } from 'crypto';
 import { PrismaService } from '../../database/prisma.service';
 import { InventoryService } from '../inventory/inventory.service';
+import { ShippingService } from '../shipping/shipping.service';
 import { PaymentProviderRegistry } from './registry/payment-provider.registry';
 
 /**
@@ -21,6 +22,7 @@ export class PaymentsService {
     private readonly prisma: PrismaService,
     private readonly registry: PaymentProviderRegistry,
     private readonly inventoryService: InventoryService,
+    private readonly shippingService: ShippingService,
   ) {}
 
   async initializeForOrder(input: {
@@ -423,7 +425,7 @@ export class PaymentsService {
     safeMetadata?: Record<string, unknown>,
     failureReason?: string,
   ) {
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const payment = await tx.payment.findUnique({
         where: { id: paymentId },
         include: { order: { include: { items: true } } },
@@ -432,7 +434,7 @@ export class PaymentsService {
 
       // Guard against duplicate transition (e.g., webhook + redirect racing)
       if (payment.status === nextStatus) {
-        return payment;
+        return { payment, transitionedToPaid: false };
       }
 
       const prevStatus = payment.status;
@@ -509,7 +511,18 @@ export class PaymentsService {
         }
       }
 
-      return updated;
+      return { payment: updated, transitionedToPaid: nextStatus === 'PAID' && prevStatus !== 'PAID' };
     });
+
+    // External Aramex SOAP call MUST run strictly outside the DB transaction.
+    if (result.transitionedToPaid) {
+      await this.shippingService.autoCreateAramexShipmentForOrder(
+        result.payment.orderId,
+        'PAYMENT_PAID',
+        'SYSTEM_PAYMENT_WEBHOOK',
+      );
+    }
+
+    return result.payment;
   }
 }

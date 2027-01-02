@@ -12,6 +12,7 @@ import { InventoryService } from '../inventory/inventory.service';
 import { CartService } from '../cart/cart.service';
 import { PaymentGatewaysService } from '../payments/payment-gateways.service';
 import { ShippingConfigService } from '../shipping/shipping-config.service';
+import { ShippingService } from '../shipping/shipping.service';
 import { CouponsService } from '../coupons/coupons.service';
 
 export const ORDER_LIFECYCLE_STATUSES = [
@@ -128,6 +129,9 @@ export interface CreateDirectOrderInput {
   customerPhone: string;
   city: string;
   address: string;
+  district?: string;
+  region?: string;
+  postalCode?: string;
   paymentMethodKey: string;
   shippingMode: 'manual' | 'carrier' | 'none';
   carrierKey?: string;
@@ -146,6 +150,7 @@ export class OrdersService {
     private readonly inventoryService: InventoryService,
     private readonly cartService: CartService,
     private readonly shippingConfigService: ShippingConfigService,
+    private readonly shippingService: ShippingService,
     private readonly paymentGatewaysService: PaymentGatewaysService,
     private readonly couponsService: CouponsService,
   ) {}
@@ -357,9 +362,13 @@ export class OrdersService {
       customerName: input.customerName.trim(),
       email: input.customerEmail.trim().toLowerCase(),
       phone: input.customerPhone.trim(),
+      countryCode,
       city: resolvedCity,
       street: resolvedAddress,
       address: resolvedAddress,
+      ...(input.district?.trim() ? { district: input.district.trim() } : {}),
+      ...(input.region?.trim() ? { region: input.region.trim() } : {}),
+      ...(input.postalCode?.trim() ? { postalCode: input.postalCode.trim() } : {}),
       paymentMethodKey: normalizedPaymentMethod,
       paymentFee: paymentFee.toFixed(2),
       shippingMode: effectiveShippingMode,
@@ -370,7 +379,7 @@ export class OrdersService {
       ...(cleanedReceipt ? { bankTransferReceipt: cleanedReceipt } : {}),
     };
 
-    return this.prisma.$transaction(async (tx) => {
+    const createdOrder = await this.prisma.$transaction(async (tx) => {
       const order = await tx.order.create({
         data: {
           orderNumber,
@@ -453,6 +462,41 @@ export class OrdersService {
         timeline: order.statusHistory,
       };
     });
+
+    // External Aramex SOAP call MUST run strictly outside the DB transaction.
+    let autoShipment: {
+      created: boolean;
+      trackingNumber?: string | null;
+      status: string;
+    } | null = null;
+    if (
+      orderRequiresShipping &&
+      effectiveShippingMode === 'carrier' &&
+      resolvedCarrierKey === 'aramex' &&
+      normalizedPaymentMethod === 'cod'
+    ) {
+      const outcome = await this.shippingService.autoCreateAramexShipmentForOrder(
+        createdOrder.id,
+        'ORDER_COD',
+        input.customerId ?? 'SYSTEM_COD_CHECKOUT',
+      );
+      autoShipment = {
+        created: outcome.created,
+        trackingNumber: outcome.trackingNumber ?? null,
+        status: outcome.created
+          ? 'CREATED'
+          : outcome.alreadyExists
+            ? 'ALREADY_EXISTS'
+            : outcome.skipped
+              ? 'SKIPPED'
+              : 'FAILED',
+      };
+    }
+
+    return {
+      ...createdOrder,
+      ...(autoShipment ? { autoShipment } : {}),
+    };
   }
 
   async createOrderFromCart(
@@ -567,7 +611,7 @@ export class OrdersService {
     const nextPaymentStatus = overrides?.paymentStatus ?? target.paymentStatus;
     const nextShippingStatus = overrides?.shippingStatus ?? target.shippingStatus;
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id: orderId },
         include: { items: true },
@@ -673,6 +717,21 @@ export class OrdersService {
         timeline: statusHistory,
       };
     });
+
+    if (
+      stageKey === 'CONFIRMED' ||
+      stageKey === 'PAID_CONFIRMED' ||
+      stageKey === 'PROCESSING' ||
+      stageKey === 'READY_FOR_SHIPMENT'
+    ) {
+      await this.shippingService.autoCreateAramexShipmentForOrder(
+        orderId,
+        'ORDER_CONFIRMED',
+        actorId,
+      );
+    }
+
+    return result;
   }
 
   async reviewBankTransfer(
@@ -683,7 +742,7 @@ export class OrdersService {
   ) {
     const trimmedNote = note?.trim() || null;
 
-    return this.prisma.$transaction(async (tx) => {
+    const result = await this.prisma.$transaction(async (tx) => {
       const order = await tx.order.findUnique({
         where: { id: orderId },
         include: { items: true },
@@ -774,6 +833,16 @@ export class OrdersService {
         timeline: statusHistory,
       };
     });
+
+    if (decision === 'APPROVED') {
+      await this.shippingService.autoCreateAramexShipmentForOrder(
+        orderId,
+        'BANK_TRANSFER_APPROVED',
+        actorId,
+      );
+    }
+
+    return result;
   }
 
   async trackOrderByNumber(orderNumberRaw: string) {

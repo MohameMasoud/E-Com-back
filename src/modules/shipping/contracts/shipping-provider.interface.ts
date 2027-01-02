@@ -27,6 +27,7 @@ export interface CreateShipmentInput {
   carrierName: string;
   trackingNumber?: string;
   deliveryNotes?: string;
+  autoCreated?: boolean;
 }
 
 export interface ShipmentResult {
@@ -34,6 +35,13 @@ export interface ShipmentResult {
   carrierName: string;
   trackingNumber?: string;
   status: ShippingStatus;
+  labelUrl?: string;
+  mode?: 'test' | 'live';
+  productGroup?: string;
+  productType?: string;
+  weightKg?: number;
+  numberOfPieces?: number;
+  warnings?: string[];
 }
 
 export interface TrackingResult {
@@ -48,10 +56,15 @@ export interface TrackingResult {
   }>;
 }
 
+export interface CarrierValidationResult {
+  ok: boolean;
+  message: string;
+  missingFields?: string[];
+}
+
 /**
  * Provider-agnostic Shipping Contract.
- * Automated carriers (SPL, Aramex, SMSA, DHL, iMile) can implement this later
- * without changing Orders, Checkout, or Payments.
+ * Automated carriers (Aramex, etc.) implement this without changing Checkout or Payments.
  */
 export interface ShippingProvider {
   readonly providerKey: string;
@@ -59,6 +72,7 @@ export interface ShippingProvider {
   getRates(query: ShippingRateQuery): Promise<ShippingRateOption[]>;
   createShipment(input: CreateShipmentInput): Promise<ShipmentResult>;
   trackShipment(trackingNumber: string): Promise<TrackingResult | null>;
+  validateConnection?(countryCode?: string): Promise<CarrierValidationResult>;
   fetchCities?(countryCode: string, state?: string, nameStartsWith?: string): Promise<unknown>;
   validateAddress?(input: {
     countryCode: string;

@@ -4,6 +4,7 @@ import { randomBytes } from 'crypto';
 import type { AppEnv } from '../../../../config/env.validation';
 import { PrismaService } from '../../../../database/prisma.service';
 import type {
+  CarrierValidationResult,
   CreateShipmentInput,
   ShipmentResult,
   ShippingProvider,
@@ -164,4 +165,6 @@ export abstract class BaseCarrierShippingAdapter implements ShippingProvider {
       })),
     };
   }
+
+  validateConnection?(countryCode?: string): Promise<CarrierValidationResult>;
 }

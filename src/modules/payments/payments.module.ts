@@ -1,5 +1,6 @@
 import { Module, OnModuleInit } from '@nestjs/common';
 import { InventoryModule } from '../inventory/inventory.module';
+import { ShippingModule } from '../shipping/shipping.module';
 import { MoyasarAdapter } from './adapters/moyasar/moyasar.adapter';
 import { MoyasarClient } from './adapters/moyasar/moyasar.client';
 import { AdminPaymentsController } from './admin-payments.controller';
@@ -12,10 +13,10 @@ import { PaymentProviderRegistry } from './registry/payment-provider.registry';
 
 /**
  * Fully isolated Payments Module.
- * Registers MoyasarAdapter internally; exports PaymentsService & PaymentGatewaysService to other modules.
+ * Registers MoyasarAdapter & XPayAdapter internally; triggers automatic shipping after payment commit.
  */
 @Module({
-  imports: [InventoryModule],
+  imports: [InventoryModule, ShippingModule],
   controllers: [PaymentsController, AdminPaymentsController],
   providers: [
     PaymentsService,
