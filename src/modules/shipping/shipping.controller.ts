@@ -72,6 +72,7 @@ class CarrierWebhookDto {
   @ApiPropertyOptional() @IsOptional() @IsString() note?: string;
 }
 
+<<<<<<< HEAD
 class ValidateAramexAddressDto {
   @ApiProperty({ example: 'EG' }) @IsString() countryCode!: string;
   @ApiProperty({ example: 'Cairo' }) @IsString() city!: string;
@@ -83,6 +84,11 @@ class ValidateAramexAddressDto {
 class SimulateCarrierStatusDto {
   @ApiProperty({ example: 'IN_TRANSIT' }) @IsString() status!: string;
   @ApiPropertyOptional({ example: 'aramex' }) @IsOptional() @IsString() carrierKey?: string;
+=======
+class SimulateCarrierStatusDto {
+  @ApiProperty({ example: 'IN_TRANSIT' }) @IsString() status!: string;
+  @ApiPropertyOptional({ example: 'smsa' }) @IsOptional() @IsString() carrierKey?: string;
+>>>>>>> f6159458ae7715a9113530e8eaeb94c9c3d51894
   @ApiPropertyOptional() @IsOptional() @IsString() location?: string;
   @ApiPropertyOptional() @IsOptional() @IsString() note?: string;
 }

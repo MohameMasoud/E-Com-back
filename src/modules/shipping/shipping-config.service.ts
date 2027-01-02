@@ -310,9 +310,35 @@ export class ShippingConfigService {
     };
 
     return {
+<<<<<<< HEAD
       mode: manualFallbackActive && admin.mode === 'carrier' ? 'manual' : admin.mode,
       manual,
       carriers,
+=======
+      mode: admin.mode,
+      manual: admin.manual,
+      carriers:
+        admin.mode === 'manual'
+          ? []
+          : admin.carriers
+              .filter(
+                (c) =>
+                  c.enabled &&
+                  c.configuredOnBackend &&
+                  (c.mode === 'live' || c.mode === 'test') &&
+                  c.validationStatus !== 'INVALID',
+              )
+              .map(
+                ({
+                  configuredOnBackend: _c,
+                  maskedKeyHints: _m,
+                  validationStatus: _vs,
+                  validationMessage: _vm,
+                  validatedAt: _va,
+                  ...pub
+                }) => pub,
+              ),
+>>>>>>> f6159458ae7715a9113530e8eaeb94c9c3d51894
     };
   }
 

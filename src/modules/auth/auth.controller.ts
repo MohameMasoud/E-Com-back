@@ -59,37 +59,11 @@ export class AuthController {
       'Max-Age=0',
       'Path=/api/v1/auth',
       'HttpOnly',
-      ...(isProd ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
-    ];
-    res.append('Set-Cookie', parts.join('; '));
-  }
-
-  private setCustomerRefreshCookie(res: Response, token: string): void {
-    this.setRefreshCookie(res, CUSTOMER_REFRESH_COOKIE, token, CUSTOMER_REFRESH_MAX_AGE_SECONDS);
-    const isProd = this.config.get('APP_ENV', { infer: true }) === 'production';
-    res.append(
-      'Set-Cookie',
-      [
-        'customer_session_hint=1',
-        `Max-Age=${CUSTOMER_REFRESH_MAX_AGE_SECONDS}`,
-        'Path=/',
-        ...(isProd ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
-      ].join('; '),
-    );
-  }
-
-  private clearCustomerRefreshCookie(res: Response): void {
-    this.clearRefreshCookie(res, CUSTOMER_REFRESH_COOKIE);
-    const isProd = this.config.get('APP_ENV', { infer: true }) === 'production';
-    res.append(
-      'Set-Cookie',
-      [
-        'customer_session_hint=',
-        'Max-Age=0',
-        'Path=/',
-        ...(isProd ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
-      ].join('; '),
-    );
+      'Secure',
+      'SameSite=None',
+      'Partitioned',
+    ].join('; ');
+    res.append('Set-Cookie', cookieValue);
   }
 
   private setAdminRefreshCookie(res: Response, token: string): void {

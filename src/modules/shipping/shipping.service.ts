@@ -13,7 +13,11 @@ import { CryptoVaultService } from '../security/crypto-vault.service';
 import type { ShippingRateOption, ShippingRateQuery, TrackingResult } from './contracts/shipping-provider.interface';
 import { ShippingProviderRegistry } from './registry/shipping-provider.registry';
 
+<<<<<<< HEAD
 const ALLOWED_CARRIER_KEYS = new Set(['aramex', 'manual']);
+=======
+const ALLOWED_CARRIER_KEYS = new Set(['aramex', 'smsa', 'dhl', 'spl', 'redbox', 'manual']);
+>>>>>>> f6159458ae7715a9113530e8eaeb94c9c3d51894
 
 const ALLOWED_SHIPPING_TRANSITIONS: Record<ShippingStatus, ShippingStatus[]> = {
   NOT_SHIPPED: ['READY_FOR_SHIPMENT', 'SHIPPED'],
