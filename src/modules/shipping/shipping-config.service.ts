@@ -7,6 +7,10 @@ import {
   type ValidationStatus,
 } from '../security/crypto-vault.service';
 import { AramexShippingProvider } from './providers/carriers/aramex.provider';
+import { DhlShippingProvider } from './providers/carriers/dhl.provider';
+import { RedboxShippingProvider } from './providers/carriers/redbox.provider';
+import { SmsaShippingProvider } from './providers/carriers/smsa.provider';
+import { SplShippingProvider } from './providers/carriers/spl.provider';
 import type { BaseCarrierShippingAdapter } from './providers/carriers/base-carrier.provider';
 
 export type ShippingPlatformMode = 'manual' | 'carrier' | 'hybrid';
@@ -24,7 +28,7 @@ export interface ManualShippingConfig {
 }
 
 export interface StoredCarrierConfig {
-  key: 'aramex';
+  key: 'aramex' | 'smsa' | 'dhl' | 'spl' | 'redbox';
   nameAr: string;
   nameEn: string;
   enabled: boolean;
@@ -98,9 +102,17 @@ export class ShippingConfigService {
     private readonly prisma: PrismaService,
     private readonly vault: CryptoVaultService,
     aramex: AramexShippingProvider,
+    smsa?: SmsaShippingProvider,
+    dhl?: DhlShippingProvider,
+    spl?: SplShippingProvider,
+    redbox?: RedboxShippingProvider,
   ) {
     this.carrierAdapters = new Map<string, BaseCarrierShippingAdapter>([
       [aramex.providerKey, aramex],
+      ...(smsa ? [[smsa.providerKey, smsa] as [string, BaseCarrierShippingAdapter]] : []),
+      ...(dhl ? [[dhl.providerKey, dhl] as [string, BaseCarrierShippingAdapter]] : []),
+      ...(spl ? [[spl.providerKey, spl] as [string, BaseCarrierShippingAdapter]] : []),
+      ...(redbox ? [[redbox.providerKey, redbox] as [string, BaseCarrierShippingAdapter]] : []),
     ]);
   }
 
@@ -310,35 +322,9 @@ export class ShippingConfigService {
     };
 
     return {
-<<<<<<< HEAD
       mode: manualFallbackActive && admin.mode === 'carrier' ? 'manual' : admin.mode,
       manual,
       carriers,
-=======
-      mode: admin.mode,
-      manual: admin.manual,
-      carriers:
-        admin.mode === 'manual'
-          ? []
-          : admin.carriers
-              .filter(
-                (c) =>
-                  c.enabled &&
-                  c.configuredOnBackend &&
-                  (c.mode === 'live' || c.mode === 'test') &&
-                  c.validationStatus !== 'INVALID',
-              )
-              .map(
-                ({
-                  configuredOnBackend: _c,
-                  maskedKeyHints: _m,
-                  validationStatus: _vs,
-                  validationMessage: _vm,
-                  validatedAt: _va,
-                  ...pub
-                }) => pub,
-              ),
->>>>>>> f6159458ae7715a9113530e8eaeb94c9c3d51894
     };
   }
 

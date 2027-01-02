@@ -59,11 +59,22 @@ export class AuthController {
       'Max-Age=0',
       'Path=/api/v1/auth',
       'HttpOnly',
-      'Secure',
-      'SameSite=None',
-      'Partitioned',
-    ].join('; ');
-    res.append('Set-Cookie', cookieValue);
+      ...(isProd ? ['Secure', 'SameSite=None', 'Partitioned'] : ['SameSite=Lax']),
+    ];
+    res.append('Set-Cookie', parts.join('; '));
+  }
+
+  private setCustomerRefreshCookie(res: Response, token: string): void {
+    this.setRefreshCookie(
+      res,
+      CUSTOMER_REFRESH_COOKIE,
+      token,
+      CUSTOMER_REFRESH_MAX_AGE_SECONDS,
+    );
+  }
+
+  private clearCustomerRefreshCookie(res: Response): void {
+    this.clearRefreshCookie(res, CUSTOMER_REFRESH_COOKIE);
   }
 
   private setAdminRefreshCookie(res: Response, token: string): void {

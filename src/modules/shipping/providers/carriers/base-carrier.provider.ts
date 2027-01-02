@@ -13,7 +13,7 @@ import type {
 } from '../../contracts/shipping-provider.interface';
 
 export interface CarrierMetadata {
-  key: 'aramex';
+  key: 'aramex' | 'smsa' | 'dhl' | 'spl' | 'redbox';
   nameAr: string;
   nameEn: string;
   trackingPrefix: string;

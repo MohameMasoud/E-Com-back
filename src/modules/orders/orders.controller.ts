@@ -51,8 +51,12 @@ import { JwtAuthGuard, type AuthenticatedRequest } from '../../common/auth/jwt-a
 import { OptionalJwtAuthGuard } from '../../common/auth/optional-jwt-auth.guard';
 import { PermissionsGuard } from '../../common/auth/permissions.guard';
 import { RequireActor, RequirePermissions } from '../../common/auth/permissions.decorator';
-import { IsSaudiPhone } from '../../common/validators/saudi.validators';
-import { OrdersService } from './orders.service';
+import {
+  OrdersService,
+  ORDER_LIFECYCLE_STATUSES,
+  resolveOrderDisplayStatus,
+  type OrderLifecycleStatus,
+} from './orders.service';
 
 const MAX_RECEIPT_BYTES = 5 * 1024 * 1024; // 5 MB
 
